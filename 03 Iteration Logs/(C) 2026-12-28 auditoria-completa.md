@@ -64,11 +64,8 @@ total, para todo el sitio). Si se queda corto, al precio que publica su API el
 3. Rotar `BUTACA_ADMIN_TOKEN` (pendiente desde septiembre).
 4. Quedó un invitado de prueba en la base: `invitado-d11fa174`.
 
-Decisiones tuyas:
+Decisión tuya:
 
-- Bajar a 1.000 el piso de votos **solo para series**: hoy hay 156 elegibles y a
-  quien pide solo series se le terminan en ~15 tandas; con 1.000 son 611, y las
-  animadas pasan de 19% a 23%.
 - Cuenta local con el mismo mail que Google: hoy se unen y la contraseña vieja
   sigue sirviendo. Si alguien registró tu mail y vos confirmaste el correo, conserva
   acceso. Cerrarlo implica anular la contraseña al unir.
@@ -87,3 +84,15 @@ Decisiones tuyas:
 - Accesibilidad: las estrellas no se manejan con flechas; History, Wrapped y Perfil
   no tienen "Reintentar" en todos sus errores; el mapa mete 1.201 puntos en el tab.
 - No se probó en un iPhone ni en Safari.
+
+## Después de la nota
+
+- **Piso de votos de series:** Matías eligió bajarlo a 1.000. Aplicado desde la
+  segunda vuelta del pool, no desde el arranque: con 1.000 de entrada, un fan de
+  Seinfeld recibía Big Time Rush en la primera tanda. En 24 tandas seguidas de solo
+  series: 106 → 135 distintas (perfil de crimen) y 48 → 74 (comedia). Las animadas
+  suben de 8% a 19% y de 21% a 27%.
+- **Regresión propia, arreglada:** el cambio que resolvía bien las series daba 500
+  en `/recommend`, la home y el buscador a quien hubiera amado una serie guardada
+  sin id de TMDb. Los logs de Render no muestran ningún caso real. Se escapó porque
+  el test mockeaba la función y no la respuesta de TMDb.

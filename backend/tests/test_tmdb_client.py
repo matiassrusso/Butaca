@@ -1741,3 +1741,25 @@ def test_picker_keeps_the_low_vote_floor_so_niche_options_survive() -> None:
     default = [u for u in calls if f"vote_count.gte={tmdb_client.MIN_VOTE_COUNT}" in u]
     assert picker, "el picker tiene que seguir usando el piso bajo"
     assert default, "el pool por defecto tiene que usar el piso alto"
+
+
+def test_series_pool_widens_only_after_the_first_round(monkeypatch) -> None:
+    """Con 3000 votos hay 156 series y se agotaban; con 1000 desde el arranque la
+    primera tanda se llenaba de títulos que nadie reconoce."""
+    monkeypatch.setenv("TMDB_API_KEY", "fake")
+    urls: list[str] = []
+
+    def fake_get_json(url: str) -> dict:
+        urls.append(url)
+        return {"results": [], "total_pages": 50}
+
+    monkeypatch.setattr(tmdb_client, "_get_json", fake_get_json)
+    tmdb_client._PERSONALIZED_CACHE.clear()
+
+    tmdb_client._fetch_personalized_series([18], None, "fake", 1)
+    first, urls[:] = list(urls), []
+    tmdb_client._fetch_personalized_series([18], None, "fake", 2)
+
+    assert first and all("vote_count.gte=3000" in url for url in first)
+    assert urls and all("vote_count.gte=1000" in url for url in urls)
+    assert "page=1" in urls[0]

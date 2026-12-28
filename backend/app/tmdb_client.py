@@ -258,6 +258,15 @@ ENRICH_WORKERS = 8
 # 1.128 títulos / 57 páginas, de sobra para la ventana de PERSONALIZED_PAGE_WINDOW.
 MIN_VOTE_COUNT = 3000
 
+# Las series juntan muchos menos votos que las películas en TMDb: con 3000 hay
+# 156 elegibles en total (medido 2026-12-28) y a quien pide solo series se le
+# acababan en 8 a 17 tandas. Con 1000 son 611. Entra recién cuando ya consumió
+# las primeras (ver _fetch_personalized_series): usarlo desde el arranque le
+# mostraba sitcoms de Nickelodeon en la primera tanda a un fan de Seinfeld.
+# Decisión de Matías; las películas siguen en 3000.
+MIN_VOTE_COUNT_SERIES = 1000
+
+
 # El picker ("a tu elección") mantiene el piso viejo A PROPÓSITO: ahí el usuario
 # pidió algo angosto explícitamente, y filtrar por popularidad justo entonces
 # vacía las opciones. Medido con el piso alto: "b movie" (vibra Schlock) queda
@@ -793,7 +802,7 @@ def seed_weekly_trending(week: str, picks: list[dict]) -> None:
 
 def fetch_catalog_stats() -> dict:
     """Real counts from the same TMDb pool recommendations are drawn from
-    (vote_count.gte MIN_VOTE_COUNT, matching _fetch_from_discover), not the raw TMDb
+    (mismos pisos de votos que el pool), not the raw TMDb
     total which is inflated by obscure/duplicate entries. Cached a day —
     this backs a footer decoration, not something that needs to be live."""
     global _catalog_stats_cache
@@ -806,14 +815,14 @@ def fetch_catalog_stats() -> dict:
     if not api_key:
         raise TmdbError("TMDB_API_KEY no configurada.")
 
-    def _total_results(url: str) -> int:
-        params = {"api_key": api_key, "vote_count.gte": MIN_VOTE_COUNT, "include_adult": "false"}
+    def _total_results(url: str, min_votes: int) -> int:
+        params = {"api_key": api_key, "vote_count.gte": min_votes, "include_adult": "false"}
         data = _get_json(f"{url}?{urllib.parse.urlencode(params)}")
         return int(data.get("total_results", 0))
 
     stats = {
-        "movies": _total_results(DISCOVER_URL),
-        "series": _total_results(DISCOVER_TV_URL),
+        "movies": _total_results(DISCOVER_URL, MIN_VOTE_COUNT),
+        "series": _total_results(DISCOVER_TV_URL, MIN_VOTE_COUNT_SERIES),
         "genres": len(set(GENRE_ID_TAG_MAP) | set(TV_GENRE_ID_TAG_MAP)),
     }
     _catalog_stats_cache = (_now_monotonic() + _CATALOG_STATS_CACHE_TTL_SECONDS, stats)
@@ -1590,6 +1599,7 @@ def _fetch_personalized_discover(
     api_key: str,
     start_page: int = 1,
     pages: int = PERSONALIZED_PAGES,
+    min_votes: int = MIN_VOTE_COUNT,
 ) -> list[dict]:
     # confirmed empirically (docs/(C) research-tmdb-discover-personalization.md):
     # pipe within a param is OR (any of these genres/people), different
@@ -1597,7 +1607,7 @@ def _fetch_personalized_discover(
     # decade window all narrow together in a single request, no need to
     # split into one request per filter.
     cache_key = (
-        kind, tuple(sorted(genre_ids)), tuple(sorted(person_ids)), decade, start_page, pages,
+        kind, tuple(sorted(genre_ids)), tuple(sorted(person_ids)), decade, start_page, pages, min_votes,
     )
     cached = _get_cached_personalized(cache_key)
     if cached is not None:
@@ -1607,7 +1617,7 @@ def _fetch_personalized_discover(
         "api_key": api_key,
         "language": "en-US",
         "sort_by": "vote_average.desc",
-        "vote_count.gte": MIN_VOTE_COUNT,
+        "vote_count.gte": min_votes,
         "include_adult": "false",
     }
     if genre_ids:
@@ -1640,6 +1650,19 @@ def _fetch_personalized_discover(
 
     _store_cached_personalized(cache_key, mapped)
     return mapped
+
+
+def _fetch_personalized_series(
+    genre_ids: list[int], decade: int | None, api_key: str, start_page: int
+) -> list[dict]:
+    """La primera vuelta sale de las muy votadas; después, del pool ancho desde
+    su primera página (con otro piso es otra lista, no la continuación)."""
+    wide = start_page > 1
+    return _fetch_personalized_discover(
+        DISCOVER_TV_URL, "series", TV_GENRE_ID_TAG_MAP, genre_ids, [], decade, api_key,
+        start_page - 1 if wide else 1,
+        min_votes=MIN_VOTE_COUNT_SERIES if wide else MIN_VOTE_COUNT,
+    )
 
 
 DISTINCTIVE_GENRES = 2
@@ -1761,9 +1784,7 @@ def fetch_personalized_candidates(
     if has_profile_signal and kind_filter in ("series", "both"):
         # with_people no existe en /discover/tv: género y década nada más
         tv_genre_ids = [TV_GENRE_NAME_ID_MAP[name] for name in genre_names if name in TV_GENRE_NAME_ID_MAP]
-        jobs.append(lambda: _fetch_personalized_discover(
-            DISCOVER_TV_URL, "series", TV_GENRE_ID_TAG_MAP, tv_genre_ids, [], top_decade, api_key, start_page,
-        ))
+        jobs.append(lambda: _fetch_personalized_series(tv_genre_ids, top_decade, api_key, start_page))
 
     def _exploration() -> list[dict]:
         items = [i for i in fetch_candidates(mood, pages=1) if kind_filter in ("both", i["kind"])]
