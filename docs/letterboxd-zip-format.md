@@ -8,11 +8,12 @@ dependencias) y lee estos archivos si están presentes:
 
 | Archivo | Para qué se usa |
 |---|---|
-| `reviews.csv` (o `ratings.csv` si no hay reviews) | base: título + rating + review de cada peli puntuada |
+| `ratings.csv` | base: título + año + puntaje vigente de **todo** lo puntuado |
+| `reviews.csv` | se suma a la base: texto de la reseña, fecha y tags. Solo trae lo que tiene reseña, así que nunca reemplaza a `ratings.csv` (hasta el 2026-12-28 lo hacía, y se perdía el resto) |
 | `diary.csv` | boost de +0.5 al rating de un título si `Rewatch` es `Yes` — rever algo es señal más fuerte que puntuarlo alto una vez |
 | `likes/films.csv` | agrega como rating sintético 4.5 cualquier título con ❤️ que no esté ya puntuado |
 | `watched.csv` | excluye de las recomendaciones todo lo ya visto, tenga rating o no (hoy solo excluíamos lo puntuado) |
-| `profile.csv` | resuelve `Favorite Films` (URIs tipo `boxd.it/xxxx`) cruzando contra `Letterboxd URI` de `watched.csv`, y las agrega como rating sintético 5.0 |
+| `profile.csv` | resuelve `Favorite Films` (URIs tipo `boxd.it/xxxx`) cruzando contra `Letterboxd URI` de `watched.csv`, y las agrega como rating sintético 5.0 solo si no tienen puntaje propio |
 | `diary.csv` / `reviews.csv` | usa `Tags` propios por film como señal positiva directa cuando coinciden con el vocabulario interno; si ambos los traen, prioriza `diary.csv` |
 
 Solo `reviews.csv`/`ratings.csv` es obligatorio — el resto es opcional, si

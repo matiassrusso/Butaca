@@ -24,6 +24,19 @@ nuevas o menos conocidas responden rápido con calidad pareja o mejor. Razón
 completa del orden elegido y de qué se descartó (con números): comentario
 arriba de `NVIDIA_MODELS` en `llm_client.py`.
 
+**2026-12-28:** `NVIDIA_MODELS` vuelve a tener un modelo,
+`nemotron-3.5-super-vl-120b-a12b`, solo como última red cuando Groq falla entero
+(8-14s; números en `docs/groq-setup.md`).
+
+**Embeddings:** `nemotron-3-embed-1b` fue dado de baja el 2026-11-23 (410 Gone).
+El código apunta a su reemplazo, `nemotron-3.5-embed-1b`, que el 2026-12-28
+respondía `400 DEGRADED function cannot be invoked`; los otros modelos de
+embeddings del catálogo dan 404 para la cuenta. Mientras tanto `/recommend` usa
+los vectores viejos guardados en la base y los títulos sin vector suman 0. Cuando
+el modelo nuevo responda, arranca solo; ahí conviene re-medir
+`embeddings.SIMILARITY_SPREAD`, que es una constante del modelo viejo, y correr
+el recompute de movimientos.
+
 **Desde el 2026-09-09 NVIDIA está fuera de la cadena sincrónica del LLM**
 (`NVIDIA_MODELS = []`): `lightning-30b` timeoutea siempre, `super-120b`
 tarda 18-20s, y varios (`nano-30b`, `llama-3.1-8b`, `llama-3.3-70b`) fueron
@@ -59,7 +72,7 @@ loader chico de `.env` que ya usaba `tmdb_client.py` (stdlib, sin sumar
   pega contra `https://integrate.api.nvidia.com/v1/chat/completions`
   (stdlib `urllib`, sin SDK), formato de chat completions estándar de OpenAI.
   Cadena de proveedores: primero `GROQ_MODELS` con `GROQ_API_KEY`
-  (`docs/groq-setup.md`), después `NVIDIA_MODELS` (hoy vacía) con
+  (`docs/groq-setup.md`), después `NVIDIA_MODELS` con
   `NVIDIA_API_KEY` — un intento por modelo, en orden, hasta que alguno
   responda. Con `response_format: json_object` en el body (medido: sin esto,
   ~1 de cada 3 refines devolvía JSON casi-válido y caía al heurístico),

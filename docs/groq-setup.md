@@ -19,9 +19,26 @@ Medido el 2026-09-09 con el prompt real de refine (perfil de ~40 títulos +
 Groq corre en hardware propio (LPU) pensado para latencia baja; NVIDIA NIM
 free-tier es GPU compartida y los modelos conocidos viven congestionados. La
 cadena real es `GROQ_MODELS` en `llm_client.py` (qwen → gpt-oss-120b →
-gpt-oss-20b); `NVIDIA_MODELS` quedó vacía a propósito, y la key de NVIDIA
-sigue haciendo falta para los embeddings del mapa de vibras
-(`vibes_clustering.py`).
+gpt-oss-20b). Desde el 2026-12-28 `NVIDIA_MODELS` tiene un solo modelo,
+`nemotron-3.5-super-vl-120b`, como última red si Groq falla entero.
+
+### Revalidado el 2026-12-28
+
+Mismos tres modelos de Groq (son los únicos de chat general que ofrece hoy), con
+el prompt real de producción (`_build_verdict_prompt`, ~1.750 tokens de entrada):
+
+| Modelo | Latencia | Nota |
+|---|---|---|
+| Groq `qwen3.8-27b` | 1,4-2,9s | sigue siendo el mejor en español; queda primero |
+| Groq `gpt-oss-120b` low | 1,1-1,5s | más plano, correcto |
+| Groq `gpt-oss-120b` medium | 3,0-3,4s | sin mejora visible |
+| Groq `gpt-oss-20b` low | 0,8-1,6s | se le escapa la tercera persona |
+| Groq `gpt-oss-20b` medium | — | JSON inválido 3 de 3 |
+| NVIDIA `nemotron-3.5-super-vl-120b` | 7,7-13,8s | 6 de 6 corridas, buen rioplatense |
+| NVIDIA `qwen4-35b-a3b` | 14-21s | un timeout de 40s en 5 |
+| NVIDIA `nemotron-3.5-lightning-30b` | 9-15s | |
+| NVIDIA kimi-k3.1, glm-5.3, minimax-m3.1, inkling-2, step-5 | timeout 40s | |
+| NVIDIA ultra-550b, gemma-3-12b | 404 | no habilitados para la cuenta |
 
 ## El 403 que costó un mes: era el User-Agent
 
@@ -40,19 +57,25 @@ Aparte, `llama-3.3-70b-versatile` (el modelo que estaba configurado) ya no
 existe en Groq (404 `model_not_found`). Catálogo vigente:
 https://console.groq.com/docs/models.
 
-## Cuotas del free tier (medidas en headers, 2026-09-09)
+## Cuotas del free tier (medidas en headers, 2026-12-28)
 
-Por modelo, y cada modelo es un bucket **independiente** con la misma key:
-30 RPM, 8K TPM, 1K RPD, 200K TPD. Un refine son ~3K tokens → ~2 por minuto y
-~65 por día por modelo, ~190/día entre los tres. `qwen3.8-27b` tiene además
-un límite no documentado de 1.000 tokens de salida por minuto → un refine
-por minuto; el segundo da 429 y la cadena pasa a gpt-oss-120b en 0,1s. El
-uso real de Butaca hoy es 30-50 refines/día, así que entra sobrado; el tope
-teórico del producto (20/día × todos los usuarios) no.
+Por modelo, y cada modelo es un bucket **independiente**: **100 requests por
+día** (eran 1.000 hasta mediados de diciembre), 8K tokens por minuto. O sea ~300
+llamadas por día entre los tres, **para todo el sitio**. La cuota es de la
+organización, no de la key: otra key de la misma cuenta gasta del mismo cupo.
+`qwen3.8-27b` tiene además un límite de tokens de salida por minuto → un refine
+por minuto; el segundo da 429 y la cadena pasa a gpt-oss-120b en 0,1s.
 
-Si algún día aprieta: Groq Dev Tier (pago por uso, estimado ~USD 4/mes para
-10 usuarios × 20 rec/día) mantiene el mismo código y la calidad ya medida —
-conviene antes que sumar OpenAI.
+Qué se hace para que alcance:
+
+- Refine y veredicto se cachean 24h (la clave incluye el perfil, así que puntuar
+  algo la invalida). Antes eran 15 minutos y cada visita a la home gastaba una.
+- El chat saca el título del mensaje con `EXTRACTION_MODELS`, no con el bueno.
+- Tope de 40 llamadas por persona por día fuera del chat (`LLM_DAILY_LIMIT`).
+- Agotado Groq, responde NVIDIA en ~10s; agotado todo, el texto del motor.
+
+Si aprieta, el paso siguiente es el Dev Tier de Groq (pago por uso): mismo código
+y misma calidad ya medida.
 
 ## Detalles de request que importan
 
@@ -63,7 +86,8 @@ conviene antes que sumar OpenAI.
   `json_validate_failed`.
 - Un 429 vuelve en 0,1s: no se duerme ni se reintenta el mismo modelo, se
   pasa al siguiente bucket.
-- Timeout 6s (`REQUEST_TIMEOUT`): Groq responde en 1-3s o falla rápido.
+- Timeout 6s (`REQUEST_TIMEOUT`): Groq responde en 1-3s o falla rápido. Para la
+  red de NVIDIA son 20s (`NVIDIA_REQUEST_TIMEOUT`).
 
 ## Cómo sacar la API key
 
@@ -81,6 +105,5 @@ GROQ_API_KEY=tu-key-acá
 
 Y en Render: env var del servicio, mismo criterio que `NVIDIA_API_KEY`
 (cambiarla no dispara redeploy solo, hace falta uno manual). Sin
-`GROQ_API_KEY` y con `NVIDIA_MODELS` vacía no hay proveedor: `/recommend`
-sigue andando con el why heurístico y loguea `no hay proveedor LLM
-configurado`.
+`GROQ_API_KEY` responde NVIDIA (lento); sin ninguna de las dos, `/recommend`
+sigue andando con el why heurístico.
