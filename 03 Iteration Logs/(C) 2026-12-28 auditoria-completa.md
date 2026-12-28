@@ -13,7 +13,7 @@ producción, salvo donde dice lo contrario.
 | **Login con Google roto para todos**: el front mandaba `id_token`, el back pide `access_token` | 422 reproducido, mismo código en el bundle de prod | corregido; falta probar el popup real |
 | Cualquier corte o 5xx **borraba la sesión**; un invitado perdía la cuenta | 503 en `/auth/me` → token borrado | solo un 401 la cierra; si no, reintenta |
 | Con "reducir movimiento" el menú **tapaba la app entera** | panel en x=0 a 375px | fuera de pantalla |
-| **Embeddings apagados** desde el 23/11: NVIDIA dio de baja el modelo (410) | llamada directa | usa los vectores guardados (~40-90% del pool) |
+| **Embeddings apagados** desde el 23/11: NVIDIA dio de baja el modelo (410) | llamada directa | usa los vectores guardados (entre 27% y 94% del pool, según el perfil) |
 | Series resueltas como la película con el mismo número de id | The Sopranos → Stalker | tipo correcto, perfiles viejos marcados para recalcular |
 | Lo que no te gustó contaba como gusto (tres 1,5★ → "tu actor favorito") | perfil de terror → Furious 7 | resta |
 | "Ya la viste" en títulos que no viste (Blade Runner 2049, 1917, todo lo coreano) | reproducido | compara bien |

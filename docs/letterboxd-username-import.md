@@ -31,7 +31,7 @@ y se descartan.
 
 ## Límite real: solo actividad reciente
 
-El feed expone alrededor de 50 entradas, no el historial completo. Medido
+El feed expone alrededor de 10 películas (eran ~50; medido de nuevo el 2026-12-28), no el historial completo. Medido
 contra el perfil público de `scorsese` el 2026-07-21:
 
 | | Scraper viejo (en local) | RSS |
