@@ -13,17 +13,17 @@ def test_qmark_to_pyformat_leaves_sql_without_placeholders_unchanged():
 
 
 def test_vibe_tables_round_trip() -> None:
-    db.save_title_embeddings([(7, "movie", [0.1, 0.2]), (7, "series", [0.3, 0.4])], "modelo-a")
+    db.save_title_embeddings([(7, "movie", [0.25, 0.5]), (7, "series", [0.75, -0.5])], "modelo-a")
 
     assert db.get_title_embeddings([(7, "movie"), (7, "series")], "modelo-a") == {
-        (7, "movie"): [0.1, 0.2],
-        (7, "series"): [0.3, 0.4],
+        (7, "movie"): [0.25, 0.5],
+        (7, "series"): [0.75, -0.5],
     }
     # los vectores de otro modelo no viven en el mismo espacio: el cache de uno
     # nunca puede contestar por el otro (dimensiones distintas = clusters rotos)
     assert db.get_title_embeddings([(7, "movie")], "modelo-b") == {}
     db.save_title_embeddings([(7, "movie", [9.9, 9.9, 9.9])], "modelo-b")
-    assert db.get_title_embeddings([(7, "movie")], "modelo-a") == {(7, "movie"): [0.1, 0.2]}
+    assert db.get_title_embeddings([(7, "movie")], "modelo-a") == {(7, "movie"): [0.25, 0.5]}
 
     db.save_vibe_clusters(
         [
@@ -90,3 +90,17 @@ def test_checkout_gives_up_instead_of_looping_forever(monkeypatch) -> None:
         pass
     else:
         raise AssertionError("tiene que propagar el error, no colgarse reintentando")
+
+
+def test_embeddings_saved_as_json_still_read_and_get_compacted() -> None:
+    with db.get_connection() as conn:
+        conn.execute(
+            "INSERT INTO title_embeddings (tmdb_id, kind, model, vector_json) VALUES (1, 'movie', 'm', '[0.5, -0.25]')"
+        )
+
+    assert db.get_title_embeddings([(1, "movie")], "m") == {(1, "movie"): [0.5, -0.25]}
+
+    with db.get_connection() as conn:
+        stored = conn.execute("SELECT vector_json FROM title_embeddings").fetchone()["vector_json"]
+    assert not stored.startswith("[")
+    assert db.get_title_embeddings([(1, "movie")], "m") == {(1, "movie"): [0.5, -0.25]}

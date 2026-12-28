@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import logging
@@ -5,6 +6,7 @@ import os
 import sqlite3
 import threading
 import time
+from array import array
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1581,6 +1583,21 @@ def get_taste_profile(user_id: int, allow_stale: bool = True) -> dict | None:
     return json.loads(row["profile_json"])
 
 
+def _pack_vector(vector: list[float]) -> str:
+    """float32 en base64 sobre la misma columna de texto: 11KB por vector contra
+    41KB en JSON, y leerlo cuesta mil veces menos CPU. Con ~200 por
+    /recommend eran 8MB desde Neon y el parseo en un décimo de núcleo."""
+    return base64.b64encode(array("f", vector).tobytes()).decode("ascii")
+
+
+def _unpack_vector(stored: str) -> list[float]:
+    if stored.startswith("["):  # fila vieja, en JSON
+        return json.loads(stored)
+    vector = array("f")
+    vector.frombytes(base64.b64decode(stored))
+    return vector.tolist()
+
+
 def get_title_embeddings(keys: list[tuple[int, str]], model: str) -> dict[tuple[int, str], list[float]]:
     """Fetch cached embeddings in chunks; TMDb ids overlap between movie and TV.
 
@@ -1590,6 +1607,7 @@ def get_title_embeddings(keys: list[tuple[int, str]], model: str) -> dict[tuple[
     matriz). Cambiar de modelo simplemente deja el cache viejo sin usar.
     """
     found: dict[tuple[int, str], list[float]] = {}
+    old_format: list[tuple[int, str, list[float]]] = []
     for start in range(0, len(keys), 400):
         chunk = keys[start:start + 400]
         if not chunk:
@@ -1601,7 +1619,13 @@ def get_title_embeddings(keys: list[tuple[int, str]], model: str) -> dict[tuple[
                 f"SELECT tmdb_id, kind, vector_json FROM title_embeddings WHERE ({where}) AND model = ?",
                 params,
             ).fetchall()
-        found.update({(row["tmdb_id"], row["kind"]): json.loads(row["vector_json"]) for row in rows})
+        for row in rows:
+            vector = _unpack_vector(row["vector_json"])
+            found[(row["tmdb_id"], row["kind"])] = vector
+            if row["vector_json"].startswith("["):
+                old_format.append((row["tmdb_id"], row["kind"], vector))
+    # las viejas se convierten solas a medida que se usan
+    save_title_embeddings(old_format, model)
     return found
 
 
@@ -1615,7 +1639,7 @@ def save_title_embeddings(entries: list[tuple[int, str, list[float]]], model: st
             VALUES (?, ?, ?, ?)
             ON CONFLICT(tmdb_id, kind, model) DO UPDATE SET vector_json = excluded.vector_json
             """,
-            [(tmdb_id, kind, model, json.dumps(vector)) for tmdb_id, kind, vector in entries],
+            [(tmdb_id, kind, model, _pack_vector(vector)) for tmdb_id, kind, vector in entries],
         )
 
 
