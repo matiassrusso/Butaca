@@ -393,7 +393,6 @@ export default function VibesMap() {
                 role="img"
                 aria-label={t("map.titleAccent")}
                 onPointerDown={(e) => {
-                  e.currentTarget.setPointerCapture(e.pointerId);
                   pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
                   const pointers = [...pointersRef.current.values()];
                   if (pointers.length === 2) {
@@ -414,7 +413,10 @@ export default function VibesMap() {
                   if (!dragRef.current || !svgRef.current) return;
                   const rect = svgRef.current.getBoundingClientRect();
                   const unitPerPx = VIEW_WIDTH / zoom / rect.width;
-                  if (Math.abs(e.clientX - dragRef.current.x) + Math.abs(e.clientY - dragRef.current.y) > 3) {
+                  if (Math.abs(e.clientX - dragRef.current.x) + Math.abs(e.clientY - dragRef.current.y) > 3 && !draggedRef.current) {
+                    // recién al arrastrar: capturado desde el pointerdown, el click
+                    // le llegaba al <svg> y tocar un punto no abría nada
+                    e.currentTarget.setPointerCapture(e.pointerId);
                     draggedRef.current = true;
                   }
                   setPan({
@@ -579,7 +581,7 @@ export default function VibesMap() {
                   {t("map.resetView")}
                 </button>
               )}
-              <div className="absolute top-3 left-3 pointer-events-none font-mono text-[9px] uppercase tracking-widest text-muted-foreground/70">
+              <div className="absolute top-3 left-3 pointer-events-none font-mono text-[9px] uppercase tracking-widest text-muted-foreground">
                 {t("map.zoomHint")}
               </div>
 

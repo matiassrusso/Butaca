@@ -89,7 +89,7 @@ export default function Feedback() {
                 maxLength={MAX_MESSAGE_LENGTH}
                 rows={8}
                 placeholder={t("feedback.messagePlaceholder")}
-                className="w-full resize-y border-2 border-foreground bg-background px-4 py-3 text-sm leading-relaxed placeholder:text-muted-foreground/70 focus:outline-none focus:border-accent"
+                className="w-full resize-y border-2 border-foreground bg-background px-4 py-3 text-sm leading-relaxed placeholder:text-muted-foreground focus:outline-none focus:border-accent"
               />
               <p className="mt-2 text-right font-mono text-[10px] text-muted-foreground" aria-live="polite">
                 {message.length}/{MAX_MESSAGE_LENGTH}
@@ -110,7 +110,7 @@ export default function Feedback() {
                 onChange={(event) => setEmail(event.target.value)}
                 maxLength={320}
                 placeholder={t("feedback.emailPlaceholder")}
-                className="w-full border-2 border-foreground bg-background px-4 py-3 text-sm placeholder:text-muted-foreground/70 focus:outline-none focus:border-accent"
+                className="w-full border-2 border-foreground bg-background px-4 py-3 text-sm placeholder:text-muted-foreground focus:outline-none focus:border-accent"
               />
               <p className="mt-2 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
                 {t("feedback.emailHint")}

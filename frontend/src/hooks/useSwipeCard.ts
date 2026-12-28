@@ -78,5 +78,11 @@ export function useSwipeCard(handlers: Partial<Record<SwipeDirection, () => void
     handlers[direction]?.();
   }
 
-  return { cardRef, hint, onPointerDown, onPointerMove, onPointerUp };
+  function onPointerCancel() {
+    startRef.current = null;
+    setHint(null);
+    setTransform(0, 0, true);
+  }
+
+  return { cardRef, hint, onPointerDown, onPointerMove, onPointerUp, onPointerCancel };
 }

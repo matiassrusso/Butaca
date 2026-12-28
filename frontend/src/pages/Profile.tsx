@@ -6,6 +6,10 @@ import { useLocation } from "wouter";
 import { PageTransition } from "@/components/PageTransition";
 import { API_BASE_URL, useAuth } from "@/hooks/useAuth";
 import { useLang, type Lang } from "@/lib/i18n";
+import { errDetail } from "@/lib/errDetail";
+import { loginPath } from "@/lib/nextPath";
+import { GoogleSignInButton } from "@/components/GoogleSignInButton";
+import { genreName } from "@/lib/genres";
 
 type GenreWeight = { genre: string; weight: number };
 type DecadeCount = { decade: number; count: number };
@@ -58,7 +62,7 @@ const RADAR_RADIUS = 140;
 const RADAR_LABEL_PAD = 56;
 
 function GenreRadar({ genres }: { genres: GenreWeight[] }) {
-  const { t } = useLang();
+  const { t, lang } = useLang();
   const n = genres.length;
   const maxWeight = Math.max(...genres.map((g) => g.weight), 1);
 
@@ -81,7 +85,7 @@ function GenreRadar({ genres }: { genres: GenreWeight[] }) {
       className="w-full h-auto max-w-md mx-auto"
     >
       <title id="genre-radar-title">{t("profile.genreSignature")}</title>
-      <desc id="genre-radar-description">{genres.map((genre) => `${genre.genre}: ${genre.weight}`).join(", ")}</desc>
+      <desc id="genre-radar-description">{genres.map((genre) => `${genreName(genre.genre, lang)}: ${genre.weight}`).join(", ")}</desc>
       {[0.25, 0.5, 0.75, 1].map((ring) => (
         <circle key={ring} cx={RADAR_CENTER} cy={RADAR_CENTER} r={RADAR_RADIUS * ring} fill="none" stroke="currentColor" strokeOpacity={0.08} />
       ))}
@@ -107,7 +111,7 @@ function GenreRadar({ genres }: { genres: GenreWeight[] }) {
             className="fill-current font-mono uppercase"
             style={{ fontSize: 10, letterSpacing: "0.1em" }}
           >
-            {g.genre}
+            {genreName(g.genre, lang)}
           </text>
         );
       })}
@@ -210,7 +214,7 @@ function LetterboxdAccount() {
           {saving ? t("profile.letterboxdSaving") : t("common.save")}
         </button>
       </div>
-      <p className="font-mono text-[10px] uppercase leading-relaxed text-muted-foreground/60 mt-3">
+      <p className="font-mono text-[10px] uppercase leading-relaxed text-muted-foreground mt-3">
         {t("profile.letterboxdNote")}
       </p>
     </div>
@@ -264,7 +268,7 @@ function AllowTogetherToggle() {
           />
         </span>
       </button>
-      <p className="font-mono text-[10px] uppercase leading-relaxed text-muted-foreground/60 mt-3">
+      <p className="font-mono text-[10px] uppercase leading-relaxed text-muted-foreground mt-3">
         {t("profile.allowTogetherNote")}
       </p>
     </div>
@@ -288,11 +292,14 @@ export default function Profile() {
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
 
-  async function handleDeleteAccount() {
+  // el invitado no tiene contraseña que conozca nadie; alcanza con su sesión
+  const needsPassword = !user?.isGuest;
+
+  async function handleDeleteAccount(googleAccessToken?: string) {
     setDeleting(true);
     setDeleteError("");
     try {
-      await deleteAccount(deletePassword);
+      await deleteAccount({ password: deletePassword, googleAccessToken });
       toast.success(t("profile.deleteSuccess"));
       navigate("/");
     } catch (err) {
@@ -304,7 +311,7 @@ export default function Profile() {
 
   useEffect(() => {
     if (!authLoading && !isAuthenticated) {
-      navigate("/login");
+      navigate(loginPath());
     }
   }, [authLoading, isAuthenticated, navigate]);
 
@@ -341,7 +348,7 @@ export default function Profile() {
       .then(async (response) => {
         if (!response.ok) {
           const body = await response.json().catch(() => null);
-          throw new Error(body?.detail ?? t("profile.tasteError"));
+          throw new Error(errDetail(body, t("profile.tasteError")));
         }
         return response.json();
       })
@@ -422,7 +429,7 @@ export default function Profile() {
                 )}
               </p>
               {summary?.avatar_url && summary.top_title && (
-                <p className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground/60 mt-1">
+                <p className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground mt-1">
                   {t("profile.avatarFrom", { title: summary.top_title })}
                 </p>
               )}
@@ -612,7 +619,7 @@ export default function Profile() {
                 className="mt-2 w-full bg-transparent border-b-2 border-foreground py-2 font-mono text-sm focus:outline-none focus:border-destructive"
               />
             </label>
-            <label className="block">
+            {needsPassword && <label className="block">
               <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
                 {t("profile.deletePassword")}
               </span>
@@ -622,15 +629,23 @@ export default function Profile() {
                 onChange={(e) => setDeletePassword(e.target.value)}
                 className="mt-2 w-full bg-transparent border-b-2 border-foreground py-2 font-mono text-sm focus:outline-none focus:border-destructive"
               />
-            </label>
+            </label>}
 
             <button
-              onClick={handleDeleteAccount}
-              disabled={deleting || confirmUsername !== user?.username || !deletePassword}
+              onClick={() => handleDeleteAccount()}
+              disabled={deleting || confirmUsername !== user?.username || (needsPassword && !deletePassword)}
               className="w-full py-3 border-2 border-destructive text-destructive font-mono text-xs uppercase tracking-widest hover:bg-destructive hover:text-destructive-foreground transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-destructive"
             >
               {deleting ? t("profile.deleting") : t("profile.deleteButton")}
             </button>
+
+            {user?.hasGoogle && (
+              <GoogleSignInButton
+                onCredential={(accessToken) => handleDeleteAccount(accessToken)}
+                disabled={deleting || confirmUsername !== user.username}
+                label={t("profile.deleteWithGoogle")}
+              />
+            )}
 
             {deleteError && (
               <div className="p-3 border-2 border-destructive/50 font-mono text-xs text-destructive">

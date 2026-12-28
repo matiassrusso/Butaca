@@ -1,4 +1,4 @@
-import { API_BASE_URL } from "../hooks/useAuth";
+import { API_BASE_URL, TOKEN_KEY, UNAUTHORIZED_EVENT } from "../hooks/useAuth";
 
 // Manda Accept-Language en cada request al backend, para que los mensajes de
 // error (`detail` de las HTTPException) vengan en el idioma elegido — sin
@@ -37,6 +37,19 @@ export function installApiLangHeader() {
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
     if (!headers.has("Accept-Language")) headers.set("Accept-Language", currentLang());
-    return original(input, { ...init, headers });
+    return original(input, { ...init, headers }).then((response) => {
+      // Sesión vencida en cualquier pantalla: antes cada una mostraba su propio
+      // error y la app seguía pareciendo logueada. Las rutas /auth/ quedan
+      // afuera (borrar la cuenta da 401 por contraseña equivocada), y un token
+      // que ya no es el actual tampoco cuenta.
+      if (
+        response.status === 401 &&
+        !url.startsWith(`${API_BASE_URL}/auth/`) &&
+        headers.get("Authorization") === `Bearer ${localStorage.getItem(TOKEN_KEY)}`
+      ) {
+        window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+      }
+      return response;
+    });
   };
 }

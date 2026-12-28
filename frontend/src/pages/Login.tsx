@@ -1,4 +1,4 @@
-import { FormEvent, useRef, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { useLocation } from "wouter";
 
 import { GoogleSignInButton } from "@/components/GoogleSignInButton";
@@ -6,6 +6,8 @@ import { PageTransition } from "@/components/PageTransition";
 import { API_BASE_URL, useAuth } from "@/hooks/useAuth";
 import { useLang } from "@/lib/i18n";
 import { PRIMARY_QUOTE } from "@/lib/quotes";
+import { errDetail } from "@/lib/errDetail";
+import { nextPath } from "@/lib/nextPath";
 
 // El backend corre en el free tier de Render, que se duerme tras inactividad:
 // la primera request puede tardar ~30-60s en despertar el server. Sin este
@@ -24,6 +26,12 @@ export default function Login() {
     if (params.has("claim")) return "claim";
     return params.has("register") ? "register" : "login";
   });
+  // ya hay sesión: no mostrar el formulario. El invitado sí lo ve, puede querer
+  // entrar a su cuenta de verdad
+  const signedIn = Boolean(user) && !user?.isGuest;
+  useEffect(() => {
+    if (signedIn) navigate(nextPath(), { replace: true });
+  }, [signedIn, navigate]);
   const isClaiming = mode === "claim" && Boolean(user?.isGuest);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -53,12 +61,12 @@ export default function Login() {
     return Object.keys(errs).length === 0;
   }
 
-  async function handleGoogle(idToken: string) {
+  async function handleGoogle(accessToken: string) {
     setLoading(true);
     setError("");
     try {
-      await googleLogin(idToken);
-      navigate("/recommend");
+      await googleLogin(accessToken);
+      navigate(nextPath());
     } catch (err) {
       setError(err instanceof Error ? err.message : t("auth.errGoogle"));
     } finally {
@@ -74,7 +82,7 @@ export default function Login() {
 
     try {
       await guestLogin();
-      navigate("/recommend");
+      navigate(nextPath());
     } catch (err) {
       setError(err instanceof Error ? err.message : t("auth.errGuest"));
     } finally {
@@ -101,7 +109,7 @@ export default function Login() {
         });
         if (!response.ok) {
           const body = await response.json().catch(() => null);
-          throw new Error(body?.detail ?? t("auth.errAuth"));
+          throw new Error(errDetail(body, t("auth.errAuth")));
         }
         setForgotSent(true);
         return;
@@ -113,7 +121,7 @@ export default function Login() {
       } else {
         await register(username, password, email);
       }
-      navigate("/recommend");
+      navigate(nextPath());
     } catch (err) {
       setError(err instanceof Error ? err.message : t("auth.errAuth"));
     } finally {
@@ -343,7 +351,7 @@ export default function Login() {
 
               {mode !== "forgot" && (
                 <div className="space-y-3">
-                  <div className="flex items-center gap-3 font-mono text-[10px] uppercase tracking-widest text-muted-foreground/60">
+                  <div className="flex items-center gap-3 font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
                     <span className="h-px flex-1 bg-foreground/10" />
                     {t("auth.or")}
                     <span className="h-px flex-1 bg-foreground/10" />
@@ -352,7 +360,7 @@ export default function Login() {
                   <GoogleSignInButton onCredential={handleGoogle} disabled={loading} />
 
                   {isClaiming ? (
-                    <p className="font-mono text-[10px] uppercase leading-relaxed tracking-widest text-muted-foreground/60">
+                    <p className="font-mono text-[10px] uppercase leading-relaxed tracking-widest text-muted-foreground">
                       {t("auth.googleKeepsRatings")}
                     </p>
                   ) : (
@@ -365,7 +373,7 @@ export default function Login() {
                       >
                         {t("auth.guestButton")}
                       </button>
-                      <p className="font-mono text-[10px] uppercase leading-relaxed tracking-widest text-muted-foreground/60">
+                      <p className="font-mono text-[10px] uppercase leading-relaxed tracking-widest text-muted-foreground">
                         {t("auth.guestDisclaimer")}
                       </p>
                     </>

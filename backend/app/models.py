@@ -48,6 +48,9 @@ class ManualRating(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     rating: float = Field(ge=0.5, le=5, multiple_of=0.5)
     kind: Literal["movie", "series"] = "movie"
+    # hay cuatro "Dune": sin esto el puntaje caía en la que estuviera de moda
+    tmdb_id: int | None = Field(default=None, ge=1, le=2**31 - 1)
+    year: int | None = Field(default=None, ge=1870, le=2100)
 
 
 class ManualRecommendRequest(BaseModel):

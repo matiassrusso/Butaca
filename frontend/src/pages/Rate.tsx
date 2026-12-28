@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, m } from "framer-motion";
 import { Film, Loader2 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -10,6 +10,7 @@ import { API_BASE_URL, useAuth } from "@/hooks/useAuth";
 import { useSwipeCard } from "@/hooks/useSwipeCard";
 import { useLang } from "@/lib/i18n";
 import type { OnboardingTitle } from "@/pages/Recommend";
+import { loginPath } from "@/lib/nextPath";
 
 // Sección para volver cuando quieras y sumar de a poco al perfil, sin
 // depender del onboarding (una vez) o un reimport de Letterboxd (pedido de
@@ -48,17 +49,25 @@ export default function Rate() {
   const [loading, setLoading] = useState(true);
   const [exhausted, setExhausted] = useState(false);
   const [error, setError] = useState("");
+  const [prefetchFailed, setPrefetchFailed] = useState(false);
   const fetchingRef = useRef(false);
+  const requestRef = useRef(0);
 
   const fetchMore = useCallback(
     (replace: boolean) => {
-      if (!token || fetchingRef.current) return;
+      // un cambio de filtro (replace) no espera a la precarga en curso: la
+      // reemplaza, y la respuesta vieja se descarta por número de pedido
+      if (!token || (!replace && fetchingRef.current)) return;
+      const request = ++requestRef.current;
       fetchingRef.current = true;
-      if (replace) setLoading(true);
-      setError("");
+      if (replace) {
+        setLoading(true);
+        setError("");
+      }
       fetch(`${API_BASE_URL}/titles/swipe-batch?kind=${kind}`, { headers: { Authorization: `Bearer ${token}` } })
         .then((response) => (response.ok ? response.json() : Promise.reject()))
         .then((body: { titles: OnboardingTitle[] }) => {
+          if (request !== requestRef.current) return;
           const fresh = body.titles ?? [];
           setTitles((prev) => (replace ? fresh : [...prev, ...fresh]));
           if (replace) {
@@ -68,9 +77,15 @@ export default function Rate() {
           setExhausted(fresh.length === 0);
         })
         // se guarda la CLAVE, no el texto: así el cartel de error también
-        // cambia de idioma si tocás el toggle con el error en pantalla
-        .catch(() => setError("rate.error"))
+        // cambia de idioma si tocás el toggle con el error en pantalla. Solo en
+        // la carga visible: si falla la precarga todavía hay cola por delante
+        .catch(() => {
+          if (request !== requestRef.current) return;
+          if (replace) setError("rate.error");
+          else setPrefetchFailed(true);
+        })
         .finally(() => {
+          if (request !== requestRef.current) return;
           setLoading(false);
           fetchingRef.current = false;
         });
@@ -79,20 +94,21 @@ export default function Rate() {
   );
 
   useEffect(() => {
-    if (!authLoading && !isAuthenticated) navigate("/login");
+    if (!authLoading && !isAuthenticated) navigate(loginPath());
   }, [authLoading, isAuthenticated, navigate]);
 
   useEffect(() => {
     setExhausted(false);
+    setPrefetchFailed(false);
     fetchMore(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, kind]);
 
   useEffect(() => {
-    if (!loading && !exhausted && titles.length - index <= PREFETCH_THRESHOLD) {
+    if (!loading && !exhausted && !error && !prefetchFailed && titles.length - index <= PREFETCH_THRESHOLD) {
       fetchMore(false);
     }
-  }, [index, titles.length, loading, exhausted, fetchMore]);
+  }, [index, titles.length, loading, exhausted, error, prefetchFailed, fetchMore]);
 
   const current = titles[index];
 
@@ -147,9 +163,11 @@ export default function Rate() {
     }
   }
 
-  const { cardRef, hint, onPointerDown, onPointerMove, onPointerUp } = useSwipeCard({
+  const { cardRef, hint, onPointerDown, onPointerMove, onPointerUp, onPointerCancel } = useSwipeCard({
     left: skip,
-    right: () => setStep("rating"),
+    // ya puntuando, un segundo swipe a la derecha no cambia nada y la card
+    // quedaba volada: sin handler, vuelve sola a su lugar
+    ...(step === "seen" ? { right: () => setStep("rating") } : {}),
   });
 
   // el swipe derecho no saca la card (sigue siendo el mismo título, solo
@@ -219,7 +237,17 @@ export default function Rate() {
         )}
 
         {!loading && error && (
-          <div className="p-4 border-2 border-destructive/50 font-mono text-xs text-destructive">{t(error)}</div>
+          <LoadError message={t(error)} onRetry={() => fetchMore(true)} />
+        )}
+
+        {!loading && !error && !current && !exhausted && prefetchFailed && (
+          <LoadError
+            message={t("rate.error")}
+            onRetry={() => {
+              setPrefetchFailed(false);
+              fetchMore(true);
+            }}
+          />
         )}
 
         {!loading && !error && !current && exhausted && (
@@ -252,7 +280,7 @@ export default function Rate() {
                   (bug real: el slide a la derecha quedaba trabado/raro
                   porque las dos peleaban por el mismo transform en el mismo
                   elemento, reportado por Matías 2026-08-03) */}
-              <motion.div
+              <m.div
                 key={current.title}
                 initial={{ x: 60, opacity: 0 }}
                 animate={{ x: 0, opacity: 1 }}
@@ -265,7 +293,7 @@ export default function Rate() {
                   onPointerDown={onPointerDown}
                   onPointerMove={onPointerMove}
                   onPointerUp={onPointerUp}
-                  onPointerCancel={onPointerUp}
+                  onPointerCancel={onPointerCancel}
                   className="relative select-none cursor-grab active:cursor-grabbing border-2 border-foreground bg-secondary"
                   style={{ touchAction: "none" }}
                 >
@@ -297,13 +325,13 @@ export default function Rate() {
                     <div className="font-mono text-[10px] text-muted-foreground mt-1">{current.year || ""}</div>
                   </div>
                 </div>
-              </motion.div>
+              </m.div>
             </AnimatePresence>
 
             <div className="max-w-xs mx-auto mt-6 overflow-hidden">
               <AnimatePresence mode="wait" initial={false}>
                 {step === "seen" ? (
-                  <motion.div
+                  <m.div
                     key="seen"
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
@@ -338,12 +366,12 @@ export default function Rate() {
                     >
                       {t("rate.wantToSee")}
                     </button>
-                    <p className="text-center font-mono text-[9px] text-muted-foreground/60 mt-3">
+                    <p className="text-center font-mono text-[9px] text-muted-foreground mt-3">
                       {t("rate.swipeHint")}
                     </p>
-                  </motion.div>
+                  </m.div>
                 ) : (
-                  <motion.div
+                  <m.div
                     key="rating"
                     initial={{ x: 30, opacity: 0 }}
                     animate={{ x: 0, opacity: 1 }}
@@ -354,7 +382,7 @@ export default function Rate() {
                       {t("rate.ratingQuestion")}
                     </p>
                     <StarRating onChange={submitRating} disabled={saving} size="lg" />
-                  </motion.div>
+                  </m.div>
                 )}
               </AnimatePresence>
             </div>
@@ -362,5 +390,21 @@ export default function Rate() {
         )}
       </main>
     </PageTransition>
+  );
+}
+
+function LoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  const { t } = useLang();
+  return (
+    <div className="p-4 border-2 border-destructive/50 font-mono text-xs text-destructive">
+      <p>{message}</p>
+      <button
+        type="button"
+        onClick={onRetry}
+        className="mt-3 border-2 border-foreground px-3 py-2 text-[10px] uppercase tracking-widest text-foreground hover:border-accent hover:text-accent"
+      >
+        {t("common.retry")}
+      </button>
+    </div>
   );
 }

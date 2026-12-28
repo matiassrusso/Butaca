@@ -140,6 +140,15 @@ PICK_OPTIONS: list[dict] = [
      "keywords": ["teen movie", "coming of age"]},
 ]
 
+# Solo las que cambian; el resto (Drama, Thriller, las vibras) es igual en inglés.
+PICK_OPTION_LABELS_EN: dict[str, str] = {
+    "action": "Action", "adventure": "Adventure", "animation": "Animation", "comedy": "Comedy",
+    "crime": "Crime", "documentary": "Documentary", "family": "Family", "fantasy": "Fantasy",
+    "history": "History", "horror": "Horror / dark", "music": "Music",
+    "psychological": "Psychological / mystery", "scifi": "Sci-fi / fantastic", "war": "War",
+    "urban": "Urban",
+}
+
 # vista derivada — mantiene el nombre/forma vieja para no tocar callers ni
 # tests que ya usan GENRE_OPTIONS[key] -> list[str]
 GENRE_OPTIONS: dict[str, list[str]] = {o["key"]: o["tags"] for o in PICK_OPTIONS}

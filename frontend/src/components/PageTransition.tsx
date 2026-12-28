@@ -1,4 +1,4 @@
-import { motion, useReducedMotion } from "framer-motion";
+import { m, useReducedMotion } from "framer-motion";
 import type { ReactNode } from "react";
 
 type PageTransitionProps = {
@@ -15,7 +15,7 @@ const variants = {
 export function PageTransition({ children, className }: PageTransitionProps) {
   const reducedMotion = useReducedMotion();
   return (
-    <motion.div
+    <m.div
       variants={variants}
       initial={reducedMotion ? false : "initial"}
       animate="animate"
@@ -24,6 +24,6 @@ export function PageTransition({ children, className }: PageTransitionProps) {
       className={className}
     >
       {children}
-    </motion.div>
+    </m.div>
   );
 }

@@ -75,8 +75,8 @@ export const RECOMMEND: Record<string, Entry> = {
     en: "We read your public Letterboxd diary (ratings, dates, rewatches). Your profile has to be public.",
   },
   "recommend.usernameWarning": {
-    es: "Ojo: esto solo trae tu actividad reciente (~50 entradas) — para tu historial completo, usá el .zip.",
-    en: "Heads up: this only pulls your recent activity (~50 entries) — for the full history, use the .zip.",
+    es: "Ojo: por acá Letterboxd solo comparte tus últimas ~10 películas — para tu historial completo, usá el .zip.",
+    en: "Heads up: Letterboxd only shares your last ~10 films this way — for the full history, use the .zip.",
   },
   "recommend.usernamePlaceholder": { es: "ej: scorsese", en: "e.g. scorsese" },
   "recommend.foreignAccount": {

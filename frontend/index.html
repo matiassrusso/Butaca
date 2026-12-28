@@ -5,6 +5,16 @@
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#faf6ed" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- antes del primer render: si espera a que cargue el JS se ve un destello claro -->
+    <script>
+      try {
+        var saved = localStorage.getItem("butaca-theme");
+        if (saved === "dark" || (saved !== "light" && matchMedia("(prefers-color-scheme: dark)").matches)) {
+          document.documentElement.classList.add("dark");
+          document.querySelector('meta[name="theme-color"]').content = "#211c19";
+        }
+      } catch (e) {}
+    </script>
     <title>Butaca — Pelis que te conocen</title>
     <meta
       name="description"

@@ -82,11 +82,11 @@ export function StaggeredMenu({
       preLayerElsRef.current = preLayers;
 
       const offscreen = position === "left" ? -100 : 100;
-      gsap.set([panel, ...preLayers], { xPercent: reducedMotion ? 0 : offscreen });
+      gsap.set([panel, ...preLayers], { xPercent: offscreen });
       gsap.set(icon, { rotate: 0, transformOrigin: "50% 50%" });
     });
     return () => ctx.revert();
-  }, [position, reducedMotion]);
+  }, [position]);
 
   const buildOpenTimeline = useCallback(() => {
     const panel = panelRef.current;
@@ -161,12 +161,20 @@ export function StaggeredMenu({
   }, [position]);
 
   const playOpen = useCallback(() => {
-    if (reducedMotion) return;
+    if (reducedMotion) {
+      // sin animación, pero moverse se tiene que mover igual: el panel quedaba
+      // siempre en pantalla y tapaba la app entera en el celular
+      gsap.set(panelRef.current, { xPercent: 0 });
+      return;
+    }
     buildOpenTimeline()?.play(0);
   }, [buildOpenTimeline, reducedMotion]);
 
   const playClose = useCallback(() => {
-    if (reducedMotion) return;
+    if (reducedMotion) {
+      gsap.set(panelRef.current, { xPercent: position === "left" ? -100 : 100 });
+      return;
+    }
     openTlRef.current?.kill();
     openTlRef.current = null;
 
@@ -267,7 +275,6 @@ export function StaggeredMenu({
         ref={toggleBtnRef}
         type="button"
         onClick={toggleMenu}
-        aria-haspopup="menu"
         aria-expanded={open}
         aria-controls="staggered-menu-panel"
         aria-label={open ? t("nav.menuClose") : t("nav.menuOpen")}
@@ -309,7 +316,7 @@ export function StaggeredMenu({
                 {items.map((item, idx) => (
                   <li className="sm-panel-itemWrap" key={item.label + idx}>
                     {item.link ? (
-                      <Link href={item.link} aria-label={item.ariaLabel} className="sm-panel-item">
+                      <Link href={item.link} aria-label={item.ariaLabel} className="sm-panel-item" onClick={closeMenu}>
                         <span className="sm-panel-itemLabel">{item.label}</span>
                       </Link>
                     ) : (

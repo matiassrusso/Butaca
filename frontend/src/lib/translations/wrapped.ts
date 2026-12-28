@@ -11,7 +11,7 @@ export const WRAPPED: Record<string, Entry> = {
   "wrapped.kicker": { es: "Resumen anual", en: "Year in review" },
   "wrapped.title": { es: "Tu año en Butaca", en: "Your year in Butaca" },
   "wrapped.inProgress": {
-    es: "Todavía va por la mitad: este año no terminó.",
+    es: "Este año todavía no terminó: el resumen sigue sumando.",
     en: "Still in progress: this year isn't over.",
   },
   "wrapped.yearPicker": { es: "Elegí el año", en: "Pick a year" },

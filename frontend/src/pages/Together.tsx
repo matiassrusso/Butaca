@@ -8,6 +8,8 @@ import { PageTransition } from "@/components/PageTransition";
 import { PosterCard } from "@/components/PosterCard";
 import { API_BASE_URL, useAuth } from "@/hooks/useAuth";
 import { useLang } from "@/lib/i18n";
+import { errDetail } from "@/lib/errDetail";
+import { loginPath } from "@/lib/nextPath";
 
 // "¿Qué vemos juntos?": la persona con la que vas a ver algo NO necesita
 // cuenta de Butaca, alcanza con su username público de Letterboxd — el mismo
@@ -40,7 +42,7 @@ export default function Together() {
   const seenWhysRef = useRef<Map<number, string>>(new Map());
 
   useEffect(() => {
-    if (!authLoading && !isAuthenticated) navigate("/login");
+    if (!authLoading && !isAuthenticated) navigate(loginPath());
   }, [authLoading, isAuthenticated, navigate]);
 
   async function handleSubmit(event: React.FormEvent) {
@@ -63,7 +65,7 @@ export default function Together() {
       });
       if (!response.ok) {
         const body = await response.json().catch(() => null);
-        throw new Error(body?.detail ?? t("together.failed"));
+        throw new Error(errDetail(body, t("together.failed")));
       }
       const data = (await response.json()) as { recommendations: Recommendation[] };
       if (!data.recommendations.length) throw new Error(t("together.empty"));
@@ -125,7 +127,7 @@ export default function Together() {
             <p className="font-mono text-[10px] text-muted-foreground mt-2">
               {t("together.noAccountNeeded")}
             </p>
-            <p className="font-mono text-[10px] text-muted-foreground/70 mt-1">
+            <p className="font-mono text-[10px] text-muted-foreground mt-1">
               {t("together.warning")}
             </p>
 
@@ -204,12 +206,12 @@ export default function Together() {
               <p className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground mt-3">
                 {t("together.resultsFor", { name: pairName })}
               </p>
-              <p className="font-mono text-[10px] text-muted-foreground/70 mt-1">
+              <p className="font-mono text-[10px] text-muted-foreground mt-1">
                 {t("together.notSaved")}
               </p>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-10">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-10 items-start">
               {picks.map((rec, i) => (
                 <PosterCard
                   key={rec.id}

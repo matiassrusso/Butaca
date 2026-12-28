@@ -37,7 +37,7 @@ export const HOME: Record<string, Entry> = {
   "home.weekly.error": { es: "Las recomendaciones semanales no están disponibles ahora.", en: "This week's picks aren't available right now." },
 
   // ─── Current picks ────────────────────────────────────────────────────
-  "home.currentPicks.label": { es: "[Current picks]", en: "[Current picks]" },
+  "home.currentPicks.label": { es: "[Tus últimos picks]", en: "[Current picks]" },
   "home.currentPicks.seeAll": { es: "Ver todo →", en: "See all →" },
 
   // ─── Metodología ──────────────────────────────────────────────────────
@@ -96,11 +96,15 @@ export const HOME: Record<string, Entry> = {
     es: "Un proyecto de Matías Russo Lacerna",
     en: "A project by Matías Russo Lacerna",
   },
-  "home.footer.stats": { es: "Catalog statistics", en: "Catalog statistics" },
+  "home.footer.stats": { es: "El catálogo en números", en: "Catalog statistics" },
   "home.footer.genres": { es: "Géneros", en: "Genres" },
   "home.footer.tmdbCredit": { es: "Datos de películas por", en: "Movie data by" },
 
   // ─── Banner de cuenta ─────────────────────────────────────────────────
+  "home.banner.offline": {
+    es: "El servidor no contesta. Tu sesión está a salvo: seguimos probando.",
+    en: "The server isn't responding. Your session is safe — we'll keep trying.",
+  },
   "home.banner.guest": {
     es: "Estás como invitado. Poné usuario y contraseña para no perder tus puntuaciones.",
     en: "You're browsing as a guest. Set a username and password so you don't lose your ratings.",

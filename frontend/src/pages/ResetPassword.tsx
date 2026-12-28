@@ -4,6 +4,7 @@ import { useLocation } from "wouter";
 import { PageTransition } from "@/components/PageTransition";
 import { API_BASE_URL } from "@/hooks/useAuth";
 import { useLang } from "@/lib/i18n";
+import { errDetail } from "@/lib/errDetail";
 
 export default function ResetPassword() {
   const { t } = useLang();
@@ -28,7 +29,7 @@ export default function ResetPassword() {
 
       if (!response.ok) {
         const body = await response.json().catch(() => null);
-        throw new Error(body?.detail ?? t("auth.errResetFailed"));
+        throw new Error(errDetail(body, t("auth.errResetFailed")));
       }
 
       setDone(true);

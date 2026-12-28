@@ -1,11 +1,15 @@
+import { lazy, Suspense } from "react";
 import { Link, useLocation } from "wouter";
 
 import { LanguageToggle } from "@/components/LanguageToggle";
 import { SearchBox } from "@/components/SearchBox";
-import { StaggeredMenu, type StaggeredMenuItem } from "@/components/StaggeredMenu";
+import type { StaggeredMenuItem } from "@/components/StaggeredMenu";
 import { ThemeToggle, useTheme } from "@/components/ThemeToggle";
 import { useAuth } from "@/hooks/useAuth";
 import { useLang } from "@/lib/i18n";
+
+// aparte: es lo único que usa gsap, y un visitante sin sesión no lo ve
+const StaggeredMenu = lazy(() => import("@/components/StaggeredMenu"));
 
 // feedback: "Recomendar" es LA acción de la app y pesaba igual que el resto —
 // ahora es un pill destacado (estilo "+ Crear" de YouTube) y lo secundario
@@ -43,9 +47,13 @@ export function Navbar() {
   ];
 
   return (
-    <nav className="sticky top-0 z-50 flex items-center justify-between px-6 py-4 bg-background/70 backdrop-blur-xl border-b border-foreground/5">
+    <nav className="sticky top-0 z-50 flex items-center justify-between gap-3 px-4 sm:px-6 py-4 bg-background/70 backdrop-blur-xl border-b border-foreground/5">
       <Link to="/" className="font-mono text-xs tracking-widest font-medium uppercase">
-        Butaca <span className="text-accent">//</span> {t("nav.tagline")}
+        Butaca
+        <span className="hidden sm:inline">
+          {" "}
+          <span className="text-accent">//</span> {t("nav.tagline")}
+        </span>
       </Link>
 
       {isAuthenticated ? (
@@ -63,12 +71,14 @@ export function Navbar() {
             {t("nav.recommend")}
           </Link>
 
-          <StaggeredMenu
-            items={menuItems}
-            socialItems={SOCIAL_ITEMS}
-            eyebrow={user?.username}
-            triggerLabel={user?.username ?? t("nav.menu")}
-          />
+          <Suspense fallback={<span className="h-8 w-24 bg-foreground" />}>
+            <StaggeredMenu
+              items={menuItems}
+              socialItems={SOCIAL_ITEMS}
+              eyebrow={user?.username}
+              triggerLabel={user?.username ?? t("nav.menu")}
+            />
+          </Suspense>
         </div>
       ) : (
         <div className="flex items-center gap-4 font-mono text-[10px] tracking-widest uppercase">

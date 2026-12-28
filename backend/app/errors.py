@@ -176,6 +176,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "es": "Ese es tu propio usuario. Poné el de la persona con la que vas a ver algo.",
         "en": "That's your own username. Enter the username of the person you're watching with.",
     },
+    # ─── Trivia ─────────────────────────────────────────────────────────
+    "trivia_year": {"es": "¿De qué año es «{title}»?", "en": "What year is “{title}” from?"},
+    "trivia_director": {"es": "¿Quién dirigió «{title}»?", "en": "Who directed “{title}”?"},
+    "trivia_actor": {"es": "¿Quién actuó en «{title}»?", "en": "Who was in “{title}”?"},
     "session_not_found": {"es": "Sesión no encontrada.", "en": "Session not found."},
     "recommendation_not_found": {
         "es": "Recomendación no encontrada.",

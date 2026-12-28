@@ -7,10 +7,12 @@ import {
   useState,
 } from "react";
 
+import { errDetail } from "../lib/errDetail";
 import { useLang } from "../lib/i18n";
 
 export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8001";
-const TOKEN_KEY = "butaca_token";
+export const TOKEN_KEY = "butaca_token";
+export const UNAUTHORIZED_EVENT = "butaca:unauthorized";
 
 type User = {
   username: string;
@@ -25,23 +27,27 @@ type User = {
   // off por default: deja que tu username de Butaca se use como amigo en
   // "¿Qué vemos juntos?" sin que tengas Letterboxd (ver /profile/allow-together)
   allowTogether: boolean;
+  // puede confirmar borrar la cuenta con Google en vez de contraseña
+  hasGoogle: boolean;
 };
 
 type AuthState = {
   user: User | null;
   token: string | null;
   loading: boolean;
+  // el servidor no contesta: la sesión se conserva y se sigue reintentando
+  offline: boolean;
   error: Error | null;
   isAuthenticated: boolean;
   login: (username: string, password: string) => Promise<void>;
   register: (username: string, password: string, email: string) => Promise<void>;
   guestLogin: () => Promise<void>;
   claimAccount: (username: string, password: string, email: string) => Promise<void>;
-  googleLogin: (idToken: string) => Promise<void>;
+  googleLogin: (accessToken: string) => Promise<void>;
   saveLetterboxdUsername: (letterboxdUsername: string) => Promise<void>;
   setAllowTogether: (allowed: boolean) => Promise<void>;
   logout: () => Promise<void>;
-  deleteAccount: (password: string) => Promise<void>;
+  deleteAccount: (confirm: { password?: string; googleAccessToken?: string }) => Promise<void>;
 };
 
 const AuthContext = createContext<AuthState | null>(null);
@@ -54,6 +60,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [token, setToken] = useState<string | null>(() => localStorage.getItem(TOKEN_KEY));
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
+  const [offline, setOffline] = useState(false);
   const [error, setError] = useState<Error | null>(null);
 
   useEffect(() => {
@@ -64,26 +71,56 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     fetch(`${API_BASE_URL}/health`).catch(() => undefined);
   }, []);
 
+  const clearSession = useCallback(() => {
+    localStorage.removeItem(TOKEN_KEY);
+    setToken(null);
+    setUser(null);
+  }, []);
+
+  useEffect(() => {
+    // un 401 en cualquier pantalla (ver lib/apiLang.ts), o salir en otra pestaña
+    function onStorage(event: StorageEvent) {
+      if (event.key !== TOKEN_KEY) return;
+      setToken(event.newValue);
+      if (!event.newValue) setUser(null);
+    }
+    window.addEventListener(UNAUTHORIZED_EVENT, clearSession);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(UNAUTHORIZED_EVENT, clearSession);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [clearSession]);
+
   useEffect(() => {
     if (!token) {
       setUser(null);
+      setOffline(false);
       setLoading(false);
       return;
     }
 
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempt = 0;
     setLoading(true);
 
-    fetch(`${API_BASE_URL}/auth/me`, { headers: { Authorization: `Bearer ${token}` } })
-      .then((response) => {
-        // control de flujo, no texto de UI: el .catch de abajo lo descarta y
-        // solo limpia la sesión — por eso no se traduce (meter `t` en las
-        // deps del efecto dispararía un /auth/me nuevo en cada toggle).
-        if (!response.ok) throw new Error("invalid session");
-        return response.json();
-      })
-      .then((data) => {
-        if (!cancelled)
+    // Solo un 401 quiere decir "esta sesión no va más". Antes cualquier falla
+    // (el servidor despertándose, un corte de wifi) borraba el token, y un
+    // invitado no tiene otra forma de volver a su cuenta: perdía todo.
+    function check() {
+      fetch(`${API_BASE_URL}/auth/me`, { headers: { Authorization: `Bearer ${token}` } })
+        .then(async (response) => {
+          if (cancelled) return;
+          if (response.status === 401) {
+            clearSession();
+            setOffline(false);
+            setLoading(false);
+            return;
+          }
+          if (!response.ok) throw new Error("unavailable");
+          const data = await response.json();
+          if (cancelled) return;
           setUser({
             username: data.username,
             email: data.email ?? null,
@@ -91,23 +128,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             letterboxdUsername: data.letterboxd_username ?? null,
             isGuest: Boolean(data.is_guest),
             allowTogether: Boolean(data.allow_together),
+            hasGoogle: Boolean(data.has_google),
           });
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setUser(null);
-          setToken(null);
-          localStorage.removeItem(TOKEN_KEY);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+          setOffline(false);
+          setLoading(false);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          attempt += 1;
+          if (attempt >= 2) setOffline(true);
+          timer = setTimeout(check, Math.min(2000 * attempt, 15000));
+        });
+    }
+    check();
 
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [token]);
+  }, [token, clearSession]);
 
   // minimal until the /auth/me effect (fired by setToken) fills in email +
   // verification status
@@ -120,6 +159,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       letterboxdUsername: null,
       isGuest: false,
       allowTogether: false,
+      hasGoogle: false,
     });
     setToken(body.token);
   }, []);
@@ -135,7 +175,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       const body = await response.json().catch(() => null);
       if (!response.ok) {
-        const message = body?.detail ?? t("auth.errLogin");
+        const message = errDetail(body, t("auth.errLogin"));
         const err = new Error(message);
         setError(err);
         throw err;
@@ -162,7 +202,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const response = await fetch(`${API_BASE_URL}/auth/guest`, { method: "POST" });
     const body = await response.json().catch(() => null);
     if (!response.ok) {
-      const message = body?.detail ?? t("auth.errGuest");
+      const message = errDetail(body, t("auth.errGuest"));
       const err = new Error(message);
       setError(err);
       throw err;
@@ -171,7 +211,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [applySession, t]);
 
   const googleLogin = useCallback(
-    async (idToken: string) => {
+    async (accessToken: string) => {
       setError(null);
       const response = await fetch(`${API_BASE_URL}/auth/google`, {
         method: "POST",
@@ -181,11 +221,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // a ESA cuenta en vez de crear una nueva y perderle el historial
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ id_token: idToken }),
+        body: JSON.stringify({ access_token: accessToken }),
       });
       const body = await response.json().catch(() => null);
       if (!response.ok) {
-        const err = new Error(body?.detail ?? t("auth.errGoogle"));
+        const err = new Error(errDetail(body, t("auth.errGoogle")));
         setError(err);
         throw err;
       }
@@ -204,7 +244,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       });
       const body = await response.json().catch(() => null);
       if (!response.ok) {
-        const err = new Error(body?.detail ?? t("auth.errClaim"));
+        const err = new Error(errDetail(body, t("auth.errClaim")));
         setError(err);
         throw err;
       }
@@ -215,35 +255,36 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const logout = useCallback(async () => {
-    if (token) {
+    const closing = token;
+    // primero acá: con el servidor dormido, "Salir" parecía no hacer nada
+    clearSession();
+    if (closing) {
       await fetch(`${API_BASE_URL}/auth/logout`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { Authorization: `Bearer ${closing}` },
       }).catch(() => undefined);
     }
-    localStorage.removeItem(TOKEN_KEY);
-    setToken(null);
-    setUser(null);
-  }, [token]);
+  }, [token, clearSession]);
 
   const deleteAccount = useCallback(
-    async (password: string) => {
+    async (confirm: { password?: string; googleAccessToken?: string }) => {
       if (!token) return;
       const response = await fetch(`${API_BASE_URL}/auth/account`, {
         method: "DELETE",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ password }),
+        body: JSON.stringify({
+          password: confirm.password ?? "",
+          google_access_token: confirm.googleAccessToken ?? "",
+        }),
       });
       if (!response.ok) {
         const body = await response.json().catch(() => null);
-        throw new Error(body?.detail ?? t("auth.errDelete"));
+        throw new Error(errDetail(body, t("auth.errDelete")));
       }
       // account (and its session) are gone server-side; clear locally too
-      localStorage.removeItem(TOKEN_KEY);
-      setToken(null);
-      setUser(null);
+      clearSession();
     },
-    [token, t],
+    [token, t, clearSession],
   );
 
   const saveLetterboxdUsername = useCallback(
@@ -284,6 +325,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         user,
         token,
         loading,
+        offline,
         error,
         isAuthenticated: Boolean(user),
         login,

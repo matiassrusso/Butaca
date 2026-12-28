@@ -37,7 +37,7 @@ export const AUTH: Record<string, Entry> = {
   // ─── Login: formulario ────────────────────────────────────────────────
   "auth.usernameLabel": { es: "Usuario", en: "Username" },
   "auth.emailLabel": { es: "Email", en: "Email" },
-  "auth.passwordLabel": { es: "Password", en: "Password" },
+  "auth.passwordLabel": { es: "Contraseña", en: "Password" },
   "auth.submitClaim": { es: "Guardar mi cuenta →", en: "Save my account →" },
   "auth.submitRegister": { es: "Crear cuenta →", en: "Create account →" },
   "auth.submitForgot": { es: "Mandar mail →", en: "Send email →" },
@@ -107,7 +107,7 @@ export const AUTH: Record<string, Entry> = {
     en: "This link has no valid token. Request a new one from the sign-in page.",
   },
   "auth.resetGoToLogin": { es: "Ir a entrar →", en: "Go to sign in →" },
-  "auth.resetNewPassword": { es: "Nueva password", en: "New password" },
+  "auth.resetNewPassword": { es: "Contraseña nueva", en: "New password" },
   "auth.resetSubmit": { es: "Cambiar contraseña →", en: "Change password →" },
   "auth.resetting": { es: "Restableciendo…", en: "Resetting…" },
   "auth.errResetFailed": {

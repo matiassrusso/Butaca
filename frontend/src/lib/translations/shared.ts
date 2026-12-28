@@ -75,4 +75,5 @@ export const SHARED: Record<string, Entry> = {
   "common.both": { es: "Ambas", en: "Both" },
   "common.movie": { es: "Película", en: "Movie" },
   "common.show": { es: "Serie", en: "Show" },
+  "common.siteTitle": { es: "Butaca — Pelis que te conocen", en: "Butaca — Movies that know you" },
 };

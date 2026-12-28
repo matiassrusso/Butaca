@@ -94,6 +94,10 @@ export const PROFILE: Record<string, Entry> = {
   },
   "profile.deletePassword": { es: "Contraseña", en: "Password" },
   "profile.deleting": { es: "Borrando…", en: "Deleting…" },
+  "profile.deleteWithGoogle": {
+    es: "Borrar confirmando con Google",
+    en: "Delete, confirming with Google",
+  },
   "profile.deleteButton": {
     es: "Borrar mi cuenta para siempre",
     en: "Delete my account forever",

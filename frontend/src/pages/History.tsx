@@ -8,6 +8,8 @@ import { PageTransition } from "@/components/PageTransition";
 import { PosterCard } from "@/components/PosterCard";
 import { API_BASE_URL, useAuth } from "@/hooks/useAuth";
 import { useLang, type Lang } from "@/lib/i18n";
+import { errDetail } from "@/lib/errDetail";
+import { loginPath } from "@/lib/nextPath";
 
 type RecommendationSession = {
   id: number;
@@ -137,7 +139,7 @@ export default function History() {
 
   useEffect(() => {
     if (!authLoading && !isAuthenticated) {
-      navigate("/login");
+      navigate(loginPath());
     }
   }, [authLoading, isAuthenticated, navigate]);
 
@@ -157,7 +159,7 @@ export default function History() {
       .then(async (response) => {
         if (!response.ok) {
           const body = await response.json().catch(() => null);
-          throw new Error(body?.detail ?? t("history.loadError"));
+          throw new Error(errDetail(body, t("history.loadError")));
         }
         return response.json();
       })
@@ -386,7 +388,7 @@ export default function History() {
                       <p className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground mb-6 max-w-3xl">
                         {session.taste_summary}
                       </p>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-8">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-8 items-start">
                         {session.recommendations.map((rec, i) => (
                           <PosterCard
                             key={rec.id}

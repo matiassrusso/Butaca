@@ -8,6 +8,8 @@ import { PageTransition } from "@/components/PageTransition";
 import { PosterCard } from "@/components/PosterCard";
 import { API_BASE_URL, useAuth } from "@/hooks/useAuth";
 import { useLang, type Lang } from "@/lib/i18n";
+import { errDetail } from "@/lib/errDetail";
+import { loginPath } from "@/lib/nextPath";
 
 type WrappedTitle = {
   title: string;
@@ -96,7 +98,7 @@ function SectionTitle({ label, note }: { label: string; note?: string }) {
         <div className="h-px flex-grow bg-foreground/10" />
       </div>
       {note && (
-        <p className="font-mono text-[10px] uppercase tracking-widest leading-relaxed text-muted-foreground/70 mt-3 max-w-2xl">
+        <p className="font-mono text-[10px] uppercase tracking-widest leading-relaxed text-muted-foreground mt-3 max-w-2xl">
           {note}
         </p>
       )}
@@ -163,7 +165,7 @@ function ShareRow({ data }: { data: WrappedData }) {
           {copied === "link" ? t("wrapped.copied") : t("wrapped.copyLink")}
         </button>
       </div>
-      <p className="font-mono text-[10px] leading-relaxed text-muted-foreground/60 mt-5 max-w-2xl normal-case">
+      <p className="font-mono text-[10px] leading-relaxed text-muted-foreground mt-5 max-w-2xl normal-case">
         {summary}
       </p>
     </section>
@@ -187,7 +189,7 @@ export default function Wrapped() {
   const requestedYear = Number.isInteger(rawYear) && rawYear > 0 ? rawYear : null;
 
   useEffect(() => {
-    if (!authLoading && !isAuthenticated) navigate("/login");
+    if (!authLoading && !isAuthenticated) navigate(loginPath());
   }, [authLoading, isAuthenticated, navigate]);
 
   useEffect(() => {
@@ -202,7 +204,7 @@ export default function Wrapped() {
       .then(async (response) => {
         if (!response.ok) {
           const body = await response.json().catch(() => null);
-          throw new Error(body?.detail ?? t("wrapped.error"));
+          throw new Error(errDetail(body, t("wrapped.error")));
         }
         return response.json();
       })
@@ -344,7 +346,7 @@ export default function Wrapped() {
                     {stat.label}
                   </div>
                   {stat.note && (
-                    <div className="font-mono text-[9px] uppercase tracking-widest text-muted-foreground/60 mt-1">
+                    <div className="font-mono text-[9px] uppercase tracking-widest text-muted-foreground mt-1">
                       {stat.note}
                     </div>
                   )}
@@ -353,7 +355,7 @@ export default function Wrapped() {
             </div>
 
             {/* qué se está contando: sin esto los números no se pueden explicar */}
-            <p className="font-mono text-[10px] uppercase tracking-widest leading-relaxed text-muted-foreground/70 mt-4 max-w-3xl">
+            <p className="font-mono text-[10px] uppercase tracking-widest leading-relaxed text-muted-foreground mt-4 max-w-3xl">
               {data.dated_count === data.total
                 ? t("wrapped.countingNoteAll", { total: formatNumber(data.total, lang) })
                 : data.dated_count === 0

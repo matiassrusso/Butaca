@@ -53,9 +53,9 @@
   --secondary-foreground: oklch(0.19 0.005 60);
   --muted: oklch(0.93 0.015 85);
   --muted-foreground: oklch(0.45 0.01 60);
-  --accent: oklch(0.58 0.19 42);
+  --accent: oklch(0.55 0.19 42);
   --accent-foreground: oklch(0.972 0.014 88);
-  --destructive: oklch(0.577 0.245 27.325);
+  --destructive: oklch(0.55 0.23 27.325);
   --destructive-foreground: oklch(0.984 0.003 247.858);
   --border: oklch(0.19 0.005 60 / 0.1);
   --input: oklch(0.19 0.005 60 / 0.15);
@@ -107,6 +107,15 @@
     font-family: var(--font-display);
     font-feature-settings: "ss01", "cv11";
     overflow-x: hidden;
+  }
+
+  /* iOS hace zoom al enfocar cualquier campo de menos de 16px y no vuelve */
+  @media (pointer: coarse) {
+    input,
+    textarea,
+    select {
+      font-size: 16px !important;
+    }
   }
 
   ::selection {

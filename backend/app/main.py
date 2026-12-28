@@ -73,7 +73,13 @@ from .models import (
     WatchlistAddRequest,
     WrappedResponse,
 )
-from .recommender import GENRE_OPTIONS, MIN_MATCH_SCORE, PICK_OPTIONS, recommend
+from .recommender import (
+    GENRE_OPTIONS,
+    MIN_MATCH_SCORE,
+    PICK_OPTION_LABELS_EN,
+    PICK_OPTIONS,
+    recommend,
+)
 
 MAX_ZIP_SIZE = 20 * 1024 * 1024  # 20MB — real Letterboxd exports run in the tens of KB
 VALID_MODES = {"profile", "recent", "genres", "watchlist"}
@@ -340,13 +346,20 @@ def health() -> dict[str, str]:
 
 
 @app.get("/recommend/options", response_model=PickOptionsResponse)
-def recommend_options() -> PickOptionsResponse:
+def recommend_options(lang: str = Depends(errors.request_lang)) -> PickOptionsResponse:
     """Opciones del picker "a tu elección" (modo genres) — reemplaza el
     array `genreOptions` que el frontend tenía hardcodeado y duplicado a
     mano (a 7 opciones tolerable, a 25+ garantiza que se desincronice).
     Sin auth, como /catalog/stats: es metadata pública del picker, no datos
     de usuario."""
-    options = [PickOption(key=o["key"], label=o["label"], group=o["group"]) for o in PICK_OPTIONS]
+    options = [
+        PickOption(
+            key=o["key"],
+            label=PICK_OPTION_LABELS_EN.get(o["key"], o["label"]) if lang == "en" else o["label"],
+            group=o["group"],
+        )
+        for o in PICK_OPTIONS
+    ]
     # un movimiento con menos títulos que una tanda de picks no se puede
     # ofrecer: por más que se amplíe el pool, el cluster ES el catálogo (en la
     # muestra real quedaron 10 de 52 clusters con 1 a 5 miembros).
@@ -1125,6 +1138,7 @@ def me(user: sqlite3.Row = Depends(auth.get_current_user)) -> dict:
         "letterboxd_username": user["letterboxd_username"],
         "is_guest": bool(user["is_guest"]),
         "allow_together": bool(user["allow_together"]),
+        "has_google": bool(user["google_sub"]),
     }
 
 
@@ -2185,43 +2199,49 @@ def onboarding_titles_endpoint(
         {
             "title": item["title"], "year": item["year"],
             "tmdb_id": item["tmdb_id"], "kind": item["kind"],
+            "rating": item["rating"], "source": item["source"],
         }
         for item in watched
         if item["title"].strip().lower() not in seed_keys
     ][:ONBOARDING_EXTRA_CAP]
     entries = seeds + extra
 
-    matches: dict[str, dict | None] = {}
+    matches: list[dict | None] = [None] * len(entries)
     if tmdb_client.is_configured():
-        def _match(entry: dict) -> tuple[str, dict | None]:
+        def _match(entry: dict) -> dict | None:
             try:
                 # el año curado fija la película exacta — sin él, "Toy Story"
                 # resolvía al Toy Story 5 en cartelera, no al de 1995
-                return entry["title"], (
-                    taste_profile.resolve_title(
+                if "kind" in entry:
+                    return taste_profile.resolve_title(
                         entry["title"], entry["kind"], entry["tmdb_id"], entry["year"]
                     )
-                    if "kind" in entry
-                    else tmdb_client.search_title(entry["title"], entry["year"])
-                )
+                return tmdb_client.search_title(entry["title"], entry["year"])
             except tmdb_client.TmdbError:
-                return entry["title"], None
+                return None
 
         with ThreadPoolExecutor(max_workers=taste_profile.MATCH_WORKERS) as pool:
-            matches = dict(pool.map(_match, entries))
+            matches = list(pool.map(_match, entries))
 
-    titles = [
-        OnboardingTitle(
-            title=entry["title"],
-            year=entry["year"] or (matches.get(entry["title"]) or {}).get("year") or 0,
-            kind=(matches.get(entry["title"]) or {}).get("kind") or "movie",
-            tmdb_id=(matches.get(entry["title"]) or {}).get("tmdb_id"),
-            poster_path=(matches.get(entry["title"]) or {}).get("poster_path"),
-            rating=(rating_by_title.get(entry["title"].strip().lower()) or (None, None))[0],
-            rating_source=(rating_by_title.get(entry["title"].strip().lower()) or (None, None))[1],
+    titles = []
+    for entry, match in zip(entries, matches):
+        match = match or {}
+        rating, source = (
+            (entry["rating"], entry["source"])
+            if "rating" in entry
+            else rating_by_title.get(entry["title"].strip().lower(), (None, None))
         )
-        for entry in entries
-    ]
+        titles.append(
+            OnboardingTitle(
+                title=entry["title"],
+                year=entry["year"] or match.get("year") or 0,
+                kind=entry.get("kind") or match.get("kind") or "movie",
+                tmdb_id=entry.get("tmdb_id") or match.get("tmdb_id"),
+                poster_path=match.get("poster_path"),
+                rating=rating,
+                rating_source=source,
+            )
+        )
     return OnboardingTitlesResponse(titles=titles)
 
 
@@ -2478,7 +2498,9 @@ def pairwise_choose(
     return {"status": "recorded"}
 
 
-def _year_trivia_question(subject: dict, others: list[dict]) -> TriviaQuestion | None:
+def _year_trivia_question(
+    subject: dict, others: list[dict], lang: str = "es"
+) -> TriviaQuestion | None:
     distractor_years = sorted(
         {item["year"] for item in others if item.get("year") and item["year"] != subject.get("year")},
         # más difícil que un distractor cualquiera: los años más CERCANOS al
@@ -2493,13 +2515,15 @@ def _year_trivia_question(subject: dict, others: list[dict]) -> TriviaQuestion |
     return TriviaQuestion(
         title=subject["title"],
         poster_path=subject.get("poster_path"),
-        question=f'¿De qué año es "{subject["title"]}"?',
+        question=errors.msg("trivia_year", lang, title=subject["title"]),
         options=options,
         correct_answer=str(subject["year"]),
     )
 
 
-def _director_trivia_question(subject: dict, others: list[dict]) -> TriviaQuestion | None:
+def _director_trivia_question(
+    subject: dict, others: list[dict], lang: str = "es"
+) -> TriviaQuestion | None:
     def _director_of(item: dict) -> str | None:
         try:
             return tmdb_client.fetch_taste_credits(item["tmdb_id"], kind=item.get("kind", "movie")).get("director")
@@ -2521,13 +2545,15 @@ def _director_trivia_question(subject: dict, others: list[dict]) -> TriviaQuesti
     return TriviaQuestion(
         title=subject["title"],
         poster_path=subject.get("poster_path"),
-        question=f'¿Quién dirigió "{subject["title"]}"?',
+        question=errors.msg("trivia_director", lang, title=subject["title"]),
         options=options,
         correct_answer=correct,
     )
 
 
-def _actor_trivia_question(subject: dict, others: list[dict]) -> TriviaQuestion | None:
+def _actor_trivia_question(
+    subject: dict, others: list[dict], lang: str = "es"
+) -> TriviaQuestion | None:
     """Más centrada en la propia película que año/director (pedido de
     Matías, 2026-08-03) -- hay que reconocer el reparto, no solo un dato de
     ficha técnica."""
@@ -2556,7 +2582,7 @@ def _actor_trivia_question(subject: dict, others: list[dict]) -> TriviaQuestion 
     return TriviaQuestion(
         title=subject["title"],
         poster_path=subject.get("poster_path"),
-        question=f'¿Quién actuó en "{subject["title"]}"?',
+        question=errors.msg("trivia_actor", lang, title=subject["title"]),
         options=options,
         correct_answer=correct,
     )
@@ -2565,7 +2591,7 @@ def _actor_trivia_question(subject: dict, others: list[dict]) -> TriviaQuestion 
 TRIVIA_BUILDERS = (_year_trivia_question, _director_trivia_question, _actor_trivia_question)
 
 
-def _build_trivia_question(user_id: int) -> TriviaQuestion | None:
+def _build_trivia_question(user_id: int, lang: str = "es") -> TriviaQuestion | None:
     """Puro entretenimiento (Matías la pidió sabiendo que no genera señal de
     gusto, a diferencia de "¿cuál te gustó más?"). El título preguntado
     (subject) sale del propio historial visto del usuario -- reconocer algo
@@ -2586,20 +2612,23 @@ def _build_trivia_question(user_id: int) -> TriviaQuestion | None:
         others = _unwatched_candidate_pool(user_id, TRIVIA_OPTION_COUNT + 2)
         if len(others) < TRIVIA_OPTION_COUNT - 1:
             continue
-        question = random.choice(TRIVIA_BUILDERS)(subject, others)
+        question = random.choice(TRIVIA_BUILDERS)(subject, others, lang)
         if question is not None:
             return question
     return None
 
 
 @app.get("/games/trivia", response_model=TriviaQuestion | None)
-def trivia_question(user: sqlite3.Row = Depends(auth.get_current_user)) -> TriviaQuestion | None:
+def trivia_question(
+    user: sqlite3.Row = Depends(auth.get_current_user),
+    lang: str = Depends(errors.request_lang),
+) -> TriviaQuestion | None:
     """Trivia de año/director/actor sobre un título que el usuario YA vio,
     con distractores de cualquier película real. None cuando no se pudo
     armar una pregunta con distractores suficientes (historial muy chico) --
     el frontend lo trata igual que el pool agotado del pairwise, ofreciendo
     reintentar."""
-    return _build_trivia_question(user["id"])
+    return _build_trivia_question(user["id"], lang)
 
 
 @app.post("/recommend/manual", response_model=RecommendResponse)
@@ -2620,7 +2649,11 @@ def recommend_titles_manual(
         )
 
     ratings = [
-        RatedItem(title=item.title, rating=item.rating, source="star", kind=item.kind) for item in payload.ratings
+        RatedItem(
+            title=item.title, rating=item.rating, source="star", kind=item.kind,
+            tmdb_id=item.tmdb_id, year=item.year,
+        )
+        for item in payload.ratings
     ]
     # every rated title is one the user has seen — never recommend it back
     extra_seen = {item.title for item in ratings}

@@ -1,5 +1,5 @@
-import { motion, useScroll, useTransform } from "framer-motion";
-import { useEffect, useRef, useState } from "react";
+import { m, useScroll, useTransform } from "framer-motion";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Link } from "wouter";
 
@@ -253,8 +253,8 @@ export default function Home() {
           <div className="grain-layer" />
         </div>
 
-        <motion.div style={{ y: heroY, opacity: heroOpacity }} className="max-w-7xl mx-auto px-6 w-full">
-          <motion.div
+        <m.div style={{ y: heroY, opacity: heroOpacity }} className="max-w-7xl mx-auto px-6 w-full">
+          <m.div
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.6 }}
@@ -262,12 +262,12 @@ export default function Home() {
           >
             <span className="size-2 bg-accent rounded-full animate-pulse" />
             <span>{t("home.hero.badge")}</span>
-          </motion.div>
+          </m.div>
 
           <h1 className="text-[15vw] md:text-[11vw] font-black tracking-tighter leading-[0.85] uppercase mb-10">
             {[t("home.hero.title1"), t("home.hero.title2"), t("home.hero.title3")].map((word, i) => (
-              <motion.span
-                key={word}
+              <Fragment key={word}>
+              <m.span
                 initial={{ opacity: 0, y: 80, rotateX: -60 }}
                 animate={{ opacity: 1, y: 0, rotateX: 0 }}
                 transition={{ duration: 0.9, delay: 0.1 + i * 0.12, ease: [0.16, 1, 0.3, 1] }}
@@ -275,20 +275,20 @@ export default function Home() {
                 style={{ transformStyle: "preserve-3d" }}
               >
                 {word}
-              </motion.span>
+              </m.span>{" "}
+              </Fragment>
             ))}
           </h1>
 
           <div className="flex flex-col md:flex-row justify-between items-start md:items-end gap-8">
-            <motion.p
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={{ delay: 0.7 }}
+            {/* sin fade: es el texto más grande de la primera pantalla, y el
+                navegador recién lo cuenta como cargado cuando se ve */}
+            <p
               className="max-w-md font-mono text-xs uppercase leading-relaxed text-muted-foreground"
             >
               {t("home.hero.method")}
-            </motion.p>
-            <motion.div
+            </p>
+            <m.div
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ delay: 0.9 }}
@@ -307,9 +307,9 @@ export default function Home() {
                 <span className="absolute inset-0 bg-accent translate-y-full group-hover:translate-y-0 transition-transform duration-500" />
                 <span className="relative z-10 ml-2 inline-block group-hover:translate-x-1 transition-transform">→</span>
               </Link>
-            </motion.div>
+            </m.div>
           </div>
-        </motion.div>
+        </m.div>
       </section>
 
       {/* Marquee — directors ticker. Decorativo: los nombres se repiten para el
@@ -376,7 +376,7 @@ export default function Home() {
               <button type="button" onClick={() => setWeeklyRetry((n) => n + 1)} className="border-2 border-foreground px-3 py-2 hover:border-accent hover:text-accent">{t("common.retry")}</button>
             </div>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-6">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-6 items-start">
               {weeklyPicks.map((rec, i) => (
                 <PosterCard
                   key={rec.tmdb_id ?? rec.title}
@@ -410,7 +410,7 @@ export default function Home() {
               {t("home.currentPicks.seeAll")}
             </Link>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-8">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-8 items-start">
             {currentPicks.map((rec, i) => (
               <PosterCard key={rec.id} rec={rec} index={i} onSelect={() => setSelectedRec(rec)}>
                 <PickText rec={rec} />
@@ -429,7 +429,7 @@ export default function Home() {
         {/* Methodology */}
         <section className="py-24 grid grid-cols-1 md:grid-cols-12 gap-12">
           <div className="md:col-span-4">
-            <motion.h2
+            <m.h2
               initial={{ opacity: 0, x: -30 }}
               whileInView={{ opacity: 1, x: 0 }}
               viewport={{ once: true }}
@@ -437,14 +437,14 @@ export default function Home() {
               className="text-5xl font-black uppercase tracking-tighter mb-4"
             >
               {t("home.method.title")}
-            </motion.h2>
+            </m.h2>
             <p className="font-mono text-xs uppercase leading-relaxed text-muted-foreground">
               {t("home.method.subtitle")}
             </p>
           </div>
           <div className="md:col-span-8 grid grid-cols-1 md:grid-cols-3 gap-8">
             {STEPS.map((number, i) => (
-              <motion.div
+              <m.div
                 key={number}
                 initial={{ opacity: 0, y: 30 }}
                 whileInView={{ opacity: 1, y: 0 }}
@@ -459,7 +459,7 @@ export default function Home() {
                 <p className="text-sm leading-relaxed text-foreground/80">
                   {t(`home.steps.${i + 1}.desc`)}
                 </p>
-              </motion.div>
+              </m.div>
             ))}
           </div>
         </section>

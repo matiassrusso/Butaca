@@ -4,6 +4,7 @@ import { useLocation } from "wouter";
 import { PageTransition } from "@/components/PageTransition";
 import { API_BASE_URL } from "@/hooks/useAuth";
 import { useLang } from "@/lib/i18n";
+import { errDetail } from "@/lib/errDetail";
 
 type Status = "verifying" | "done" | "error";
 
@@ -31,7 +32,7 @@ export default function VerifyEmail() {
       .then(async (response) => {
         if (!response.ok) {
           const body = await response.json().catch(() => null);
-          throw new Error(body?.detail ?? t("auth.errVerifyFailed"));
+          throw new Error(errDetail(body, t("auth.errVerifyFailed")));
         }
         setStatus("done");
       })

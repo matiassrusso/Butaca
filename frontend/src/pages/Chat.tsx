@@ -5,6 +5,7 @@ import { useLocation } from "wouter";
 import { PageTransition } from "@/components/PageTransition";
 import { API_BASE_URL, useAuth } from "@/hooks/useAuth";
 import { useLang } from "@/lib/i18n";
+import { loginPath } from "@/lib/nextPath";
 
 // Charla libre con el agente de Butaca (aprobado por Matías, 2026-08-09): la
 // versión conversacional de lo que hoy solo se puede pedir por el wizard de
@@ -32,9 +33,10 @@ export default function Chat() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!authLoading && !isAuthenticated) navigate("/login");
+    if (!authLoading && !isAuthenticated) navigate(loginPath());
   }, [authLoading, isAuthenticated, navigate]);
 
   // el último mensaje tiene que quedar a la vista sin que el usuario scrollee
@@ -56,7 +58,11 @@ export default function Chat() {
       const response = await fetch(`${API_BASE_URL}/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ messages: next }),
+        // el backend valida MAX_CHARS por mensaje, y las respuestas del agente
+        // pueden pasarse: una sola larga hacía fallar todos los turnos siguientes
+        body: JSON.stringify({
+          messages: next.slice(-20).map((m) => ({ ...m, content: m.content.slice(0, MAX_CHARS) })),
+        }),
       });
       const body = await response.json().catch(() => null);
       if (!response.ok) {
@@ -70,6 +76,8 @@ export default function Chat() {
       setError(t("chat.error"));
     } finally {
       setSending(false);
+      // disabled durante el envío le saca el foco: devolverlo para seguir escribiendo
+      requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
     }
   }
 
@@ -167,13 +175,14 @@ export default function Chat() {
           className="sticky bottom-6 mt-8 flex items-stretch gap-0 border-2 border-foreground bg-background"
         >
           <input
+            ref={inputRef}
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
             maxLength={MAX_CHARS}
             placeholder={t("chat.placeholder")}
             aria-label={t("chat.placeholder")}
             disabled={sending}
-            className="flex-1 px-4 py-3 bg-transparent text-sm placeholder:text-muted-foreground focus:outline-none disabled:opacity-50"
+            className="flex-1 min-w-0 px-4 py-3 bg-transparent text-sm placeholder:text-muted-foreground focus:outline-none disabled:opacity-50"
           />
           <button
             type="submit"
@@ -191,7 +200,8 @@ export default function Chat() {
               setMessages([]);
               setError("");
             }}
-            className="mt-4 font-mono text-[10px] uppercase tracking-widest text-muted-foreground hover:text-accent transition-colors flex items-center gap-2"
+            disabled={sending}
+            className="mt-4 disabled:opacity-40 font-mono text-[10px] uppercase tracking-widest text-muted-foreground hover:text-accent transition-colors flex items-center gap-2"
           >
             <RotateCcw className="w-3 h-3" />
             {t("chat.reset")}

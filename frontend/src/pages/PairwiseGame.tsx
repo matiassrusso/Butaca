@@ -7,6 +7,7 @@ import { PageTransition } from "@/components/PageTransition";
 import { API_BASE_URL, useAuth } from "@/hooks/useAuth";
 import { useLang } from "@/lib/i18n";
 import type { OnboardingTitle } from "@/pages/Recommend";
+import { loginPath } from "@/lib/nextPath";
 
 // Juego "¿cuál te gustó más?" (idea de Matías, 2026-08-02, rediseñado
 // 2026-08-03 tras un bug real: el par venía de títulos SIN VER, y elegir
@@ -70,7 +71,7 @@ export default function PairwiseGame() {
   }, [token]);
 
   useEffect(() => {
-    if (!authLoading && !isAuthenticated) navigate("/login");
+    if (!authLoading && !isAuthenticated) navigate(loginPath());
   }, [authLoading, isAuthenticated, navigate]);
 
   useEffect(() => {

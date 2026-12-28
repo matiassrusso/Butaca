@@ -16,6 +16,8 @@ import { API_BASE_URL, useAuth } from "@/hooks/useAuth";
 import { useSwipeCard } from "@/hooks/useSwipeCard";
 import { useTiltCard } from "@/hooks/useTiltCard";
 import { useLang } from "@/lib/i18n";
+import { errDetail } from "@/lib/errDetail";
+import { loginPath } from "@/lib/nextPath";
 
 type RecommendResponse = {
   taste_summary: string;
@@ -88,6 +90,10 @@ export type OnboardingTitle = {
   rating_source?: "import" | "manual" | "like" | "star" | "game" | null;
 };
 
+// identidad de un título en la grilla: hay cuatro "Dune", y con el nombre como
+// clave puntuar la de 1984 guardaba la de 2021
+const titleKey = (item: OnboardingTitle) => `${item.kind}-${item.tmdb_id ?? item.title.toLowerCase()}`;
+
 const MIN_MANUAL_RATINGS = 10; // keep in sync with backend/app/main.py::MIN_MANUAL_RATINGS
 function formatFileSize(bytes: number, lang: "es" | "en"): string {
   const value = bytes < 1024 * 1024 ? Math.round(bytes / 1024) : bytes / (1024 * 1024);
@@ -137,7 +143,7 @@ function ManualRatingCard({
 }: {
   item: OnboardingTitle;
   current: number | undefined;
-  onRate: (title: string, rating: number | null) => void;
+  onRate: (item: OnboardingTitle, rating: number | null) => void;
 }) {
   const { wrapRef, onMouseMove, onMouseLeave } = useTiltCard();
   const { t } = useLang();
@@ -181,7 +187,7 @@ function ManualRatingCard({
       <div className="mt-auto">
         <StarRating
           value={current}
-          onChange={(rating) => onRate(item.title, rating)}
+          onChange={(rating) => onRate(item, rating)}
           size="sm"
           disabled={letterboxdRating}
         />
@@ -191,7 +197,7 @@ function ManualRatingCard({
           </p>
         ) : (
           <button
-            onClick={() => onRate(item.title, null)}
+            onClick={() => onRate(item, null)}
             className="mt-1 w-full py-1 font-mono text-[9px] uppercase tracking-wider text-muted-foreground hover:text-foreground transition-colors"
           >
             {t("recommend.notSeen")}
@@ -211,7 +217,7 @@ function ManualRatingGrid({
   titles: OnboardingTitle[];
   ratings: Record<string, number>;
   loading: boolean;
-  onRate: (title: string, rating: number | null) => void;
+  onRate: (item: OnboardingTitle, rating: number | null) => void;
 }) {
   if (loading) {
     return (
@@ -224,7 +230,7 @@ function ManualRatingGrid({
   return (
     <div className="grid grid-cols-2 md:grid-cols-3 gap-6">
       {titles.map((item) => (
-        <ManualRatingCard key={item.title} item={item} current={ratings[item.title]} onRate={onRate} />
+        <ManualRatingCard key={titleKey(item)} item={item} current={ratings[titleKey(item)]} onRate={onRate} />
       ))}
     </div>
   );
@@ -245,24 +251,24 @@ function SwipeRating({
 }: {
   titles: OnboardingTitle[];
   ratings: Record<string, number>;
-  onRate: (title: string, rating: number | null) => void;
+  onRate: (item: OnboardingTitle, rating: number | null) => void;
 }) {
   const { t } = useLang();
   const [skipped, setSkipped] = useState<Set<string>>(new Set());
-  const remaining = titles.filter((t) => ratings[t.title] === undefined && !skipped.has(t.title));
+  const remaining = titles.filter((item) => ratings[titleKey(item)] === undefined && !skipped.has(titleKey(item)));
   const current = remaining[0] as OnboardingTitle | undefined;
   const doneCount = titles.length - remaining.length;
 
   function rate(rating: number | null) {
     if (!current) return;
     if (rating === null) {
-      setSkipped((prev) => new Set(prev).add(current.title));
+      setSkipped((prev) => new Set(prev).add(titleKey(current)));
     } else {
-      onRate(current.title, rating);
+      onRate(current, rating);
     }
   }
 
-  const { cardRef, hint, onPointerDown, onPointerMove, onPointerUp } = useSwipeCard({
+  const { cardRef, hint, onPointerDown, onPointerMove, onPointerUp, onPointerCancel } = useSwipeCard({
     down: () => rate(null),
   });
 
@@ -283,12 +289,12 @@ function SwipeRating({
           vertical, y con pan-y el navegador se queda el gesto para scrollear */}
       <div className="max-w-xs mx-auto" style={{ touchAction: "none" }}>
         <div
-          key={current.title}
+          key={titleKey(current)}
           ref={cardRef}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
-          onPointerCancel={onPointerUp}
+          onPointerCancel={onPointerCancel}
           className="relative select-none cursor-grab active:cursor-grabbing border-2 border-foreground bg-secondary"
         >
           {hint && (
@@ -325,7 +331,7 @@ function SwipeRating({
           {t("recommend.notSeen")}
         </button>
       </div>
-      <p className="text-center font-mono text-[9px] text-muted-foreground/60 mt-3">
+      <p className="text-center font-mono text-[9px] text-muted-foreground mt-3">
         {t("recommend.swipeHint")}
       </p>
     </div>
@@ -353,6 +359,7 @@ export default function Recommend() {
   useEffect(() => {
     setLoadingOptions(true);
     setOptionsError(false);
+    // en las deps el idioma: los nombres de los géneros vienen traducidos del backend
     fetch(`${API_BASE_URL}/recommend/options`)
       .then(async (r) => {
         if (!r.ok) throw new Error();
@@ -361,7 +368,7 @@ export default function Recommend() {
       .then((body) => setPickOptions(body.options))
       .catch(() => setOptionsError(true))
       .finally(() => setLoadingOptions(false));
-  }, [optionsRetry]);
+  }, [optionsRetry, lang]);
 
   const [importMethod, setImportMethod] = useState<ImportMethod>("zip");
   // cuántos títulos tiene el perfil de Butaca — decide el default (usuario que
@@ -430,12 +437,14 @@ export default function Recommend() {
   const [loadingTitles, setLoadingTitles] = useState(false);
   const [titlesError, setTitlesError] = useState(false);
   const [titlesRetry, setTitlesRetry] = useState(0);
+  const titlesRequested = useRef(-1);
   const [manualRatings, setManualRatings] = useState<Record<string, number>>({});
   // titles the user searched and added (seen a film that isn't in the seed list)
   const [addedTitles, setAddedTitles] = useState<OnboardingTitle[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<OnboardingTitle[]>([]);
   const [searchError, setSearchError] = useState(false);
+  const [searching, setSearching] = useState(false);
   // mismo umbral que el debounce de más abajo (2 caracteres) — mientras hay
   // una búsqueda activa, la grilla de posters muestra los resultados en vez
   // de la lista semilla
@@ -445,12 +454,12 @@ export default function Recommend() {
   // reemplazo — arranca en grilla (comportamiento de siempre)
   const [ratingView, setRatingView] = useState<"grid" | "swipe">("grid");
 
-  // added titles first (on top), then the seed list, deduped by title
+  // added titles first (on top), then the seed list, deduped
   const manualTitles = (() => {
     const seen = new Set<string>();
     const merged: OnboardingTitle[] = [];
     for (const item of [...addedTitles, ...onboardingTitles]) {
-      const key = item.title.toLowerCase();
+      const key = titleKey(item);
       if (seen.has(key)) continue;
       seen.add(key);
       merged.push(item);
@@ -479,9 +488,20 @@ export default function Recommend() {
 
   useEffect(() => {
     if (!authLoading && !isAuthenticated) {
-      navigate("/login");
+      navigate(loginPath());
     }
   }, [authLoading, isAuthenticated, navigate]);
+
+  // cada paso y cada tanda empiezan desde arriba: en el celular "Continuar"
+  // dejaba el título del paso siguiente fuera de la pantalla
+  const firstRender = useRef(true);
+  useEffect(() => {
+    if (firstRender.current) {
+      firstRender.current = false;
+      return;
+    }
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }, [step, result?.session_id]);
 
   // watchlist needs a zip (only the zip carries one); recent needs real watch
   // dates (manual ratings have none) — fall back to profile if the current
@@ -500,7 +520,10 @@ export default function Recommend() {
   // returning user sees those pre-filled and can still edit or add more
   // (reemplaza el banner "Usar mi perfil" todo-o-nada)
   useEffect(() => {
-    if (importMethod !== "manual" || onboardingTitles.length || loadingTitles || !token) return;
+    if (importMethod !== "manual" || !token || titlesRequested.current === titlesRetry) return;
+    // una vez por intento. Con loadingTitles en las deps, un error lo volvía a
+    // disparar solo y sin pausa: 470 requests en 3 segundos
+    titlesRequested.current = titlesRetry;
     setLoadingTitles(true);
     setTitlesError(false);
     fetch(`${API_BASE_URL}/onboarding/titles`, { headers: { Authorization: `Bearer ${token}` } })
@@ -513,7 +536,7 @@ export default function Recommend() {
         const prefilled = Object.fromEntries(
           body.titles
             .filter((t) => t.rating != null && (t.rating_source === "import" || t.rating_source === "star"))
-            .map((t) => [t.title, t.rating as number])
+            .map((t) => [titleKey(t), t.rating as number])
         );
         if (Object.keys(prefilled).length) {
           setManualRatings((prev) => ({ ...prefilled, ...prev }));
@@ -521,13 +544,14 @@ export default function Recommend() {
       })
       .catch(() => setTitlesError(true))
       .finally(() => setLoadingTitles(false));
-  }, [importMethod, onboardingTitles.length, loadingTitles, token, titlesRetry]);
+  }, [importMethod, token, titlesRetry]);
 
-  function rateManual(title: string, rating: number | null) {
+  function rateManual(item: OnboardingTitle, rating: number | null) {
+    const key = titleKey(item);
     setManualRatings((prev) => {
       const next = { ...prev };
-      if (rating === null) delete next[title];
-      else next[title] = rating;
+      if (rating === null) delete next[key];
+      else next[key] = rating;
       return next;
     });
   }
@@ -537,10 +561,12 @@ export default function Recommend() {
     const query = searchQuery.trim();
     if (importMethod !== "manual" || query.length < 2 || !token) {
       setSearchResults([]);
+      setSearching(false);
       return;
     }
     const controller = new AbortController();
     setSearchError(false);
+    setSearching(true);
     const timer = setTimeout(() => {
       fetch(`${API_BASE_URL}/onboarding/search?q=${encodeURIComponent(query)}`, {
         headers: { Authorization: `Bearer ${token}` },
@@ -552,9 +578,13 @@ export default function Recommend() {
         })
         .then((body) => {
           setSearchResults(body.titles);
+          setSearching(false);
         })
         .catch((error: unknown) => {
-          if (!(error instanceof DOMException && error.name === "AbortError")) setSearchError(true);
+          if (!(error instanceof DOMException && error.name === "AbortError")) {
+            setSearchError(true);
+            setSearching(false);
+          }
         });
     }, 350);
     return () => {
@@ -567,9 +597,11 @@ export default function Recommend() {
   // angosto arriba del input — ahora se puntúan directo como posters en la
   // misma grilla de abajo, sin un paso intermedio de "agregar" separado
   function rateSearchResult(item: OnboardingTitle, rating: number | null) {
-    const exists = manualTitles.some((t) => t.title.toLowerCase() === item.title.toLowerCase());
+    // "No la vi" sobre un resultado: no hay nada que agregar ni que borrar
+    if (rating === null) return;
+    const exists = manualTitles.some((t) => titleKey(t) === titleKey(item));
     if (!exists) setAddedTitles((prev) => [item, ...prev]);
-    rateManual(item.title, rating);
+    rateManual(item, rating);
     setSearchQuery("");
     setSearchResults([]);
   }
@@ -665,13 +697,17 @@ export default function Recommend() {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
           body: JSON.stringify({
-            // manualRatings solo guarda título→puntaje; el kind real vive en
-            // manualTitles (seed + agregados), así que se lo re-adjunta acá
-            ratings: Object.entries(manualRatings).map(([title, rating]) => ({
-              title,
-              rating,
-              kind: manualTitles.find((mt) => mt.title === title)?.kind ?? "movie",
-            })),
+            // manualRatings solo guarda clave→puntaje; el título vive en
+            // manualTitles (seed + agregados)
+            ratings: manualTitles
+              .filter((item) => manualRatings[titleKey(item)] !== undefined)
+              .map((item) => ({
+                title: item.title,
+                rating: manualRatings[titleKey(item)],
+                kind: item.kind,
+                tmdb_id: item.tmdb_id,
+                year: item.year || null,
+              })),
             mood: "",
             mode,
             kind_filter: kindFilter,
@@ -710,7 +746,7 @@ export default function Recommend() {
 
       if (!response.ok) {
         const body = await response.json().catch(() => null);
-        throw new Error(body?.detail ?? t("recommend.backendError"));
+        throw new Error(errDetail(body, t("recommend.backendError")));
       }
 
       const data = (await response.json()) as RecommendResponse;
@@ -983,7 +1019,7 @@ export default function Recommend() {
                           {zipFile.name} · {formatFileSize(zipFile.size, lang)}
                         </div>
                       ) : (
-                        <div className="font-mono text-[10px] text-muted-foreground/60">
+                        <div className="font-mono text-[10px] text-muted-foreground">
                           {t("recommend.dropOnlyZip")}
                         </div>
                       )}
@@ -997,7 +1033,7 @@ export default function Recommend() {
                     <p className="font-mono text-[10px] uppercase leading-relaxed text-muted-foreground mb-2">
                       {t("recommend.usernameHint")}
                     </p>
-                    <p className="font-mono text-[10px] uppercase leading-relaxed text-muted-foreground/60 mb-3">
+                    <p className="font-mono text-[10px] uppercase leading-relaxed text-muted-foreground mb-3">
                       {t("recommend.usernameWarning")}
                     </p>
                     <input
@@ -1036,7 +1072,7 @@ export default function Recommend() {
                     <p className="font-mono text-[10px] uppercase leading-relaxed text-muted-foreground mb-2 max-w-2xl">
                       {t("recommend.manualHint")}
                     </p>
-                    <p className="font-mono text-[10px] uppercase leading-relaxed text-muted-foreground/60 mb-2 max-w-2xl">
+                    <p className="font-mono text-[10px] uppercase leading-relaxed text-muted-foreground mb-2 max-w-2xl">
                       {t("recommend.manualWarning")}
                     </p>
                     <p className="font-mono text-[10px] uppercase leading-relaxed text-accent mb-6 max-w-2xl">
@@ -1099,11 +1135,12 @@ export default function Recommend() {
                           titles={searchResults}
                           ratings={manualRatings}
                           loading={false}
-                          onRate={(title, rating) => {
-                            const item = searchResults.find((r) => r.title === title);
-                            if (item) rateSearchResult(item, rating);
-                          }}
+                          onRate={rateSearchResult}
                         />
+                      ) : searching ? (
+                        <div className="p-12 text-center">
+                          <Loader2 className="w-6 h-6 text-accent animate-spin mx-auto" />
+                        </div>
                       ) : (
                         <p className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground py-6">
                           {t("recommend.searchEmpty", { query: searchQuery.trim() })}
@@ -1296,7 +1333,12 @@ export default function Recommend() {
             )}
 
             {/* Navegación del wizard */}
-            <div className="flex items-center justify-between gap-4 mt-12 pt-8 border-t border-foreground/10">
+            <div
+              className={`flex items-center justify-between gap-4 mt-12 py-4 border-t border-foreground/10 ${
+                // la grilla son ~40 pósters: sin esto "Continuar" quedaba abajo de todo
+                step === 1 && importMethod === "manual" ? "sticky bottom-0 z-30 bg-background" : ""
+              }`}
+            >
               {step > 1 ? (
                 <button
                   onClick={() => setStep((s) => (s - 1) as WizardStep)}
@@ -1310,7 +1352,7 @@ export default function Recommend() {
 
               <div className="flex items-center gap-4">
                 {step === 1 && !hasSource && (
-                  <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground/60">
+                  <span className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
                     {step1Hint}
                   </span>
                 )}
@@ -1400,7 +1442,7 @@ export default function Recommend() {
             {/* feedback: a 2 columnas en desktop ancho cada poster salía más
                 alto que el viewport — 3 columnas achican a ~600px y los 6
                 picks entran en 2 filas */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-10">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-10 items-start">
               {result.recommendations.map((rec, i) => (
                 <RecommendationCard
                   key={rec.id}

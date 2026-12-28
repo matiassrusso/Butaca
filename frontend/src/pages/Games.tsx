@@ -5,6 +5,7 @@ import { Link, useLocation } from "wouter";
 import { PageTransition } from "@/components/PageTransition";
 import { useAuth } from "@/hooks/useAuth";
 import { useLang } from "@/lib/i18n";
+import { loginPath } from "@/lib/nextPath";
 
 // Hub de juegos (idea de Matías, 2026-08-02). Criterio de selección: priorizar
 // los que además generan señal de gusto -- "¿cuál te gustó más?" cumple eso,
@@ -30,7 +31,7 @@ export default function Games() {
   const { t } = useLang();
 
   useEffect(() => {
-    if (!authLoading && !isAuthenticated) navigate("/login");
+    if (!authLoading && !isAuthenticated) navigate(loginPath());
   }, [authLoading, isAuthenticated, navigate]);
 
   if (authLoading || !isAuthenticated) {

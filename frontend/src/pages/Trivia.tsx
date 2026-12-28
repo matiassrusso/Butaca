@@ -5,6 +5,7 @@ import { useLocation } from "wouter";
 import { PageTransition } from "@/components/PageTransition";
 import { API_BASE_URL, useAuth } from "@/hooks/useAuth";
 import { useLang } from "@/lib/i18n";
+import { loginPath } from "@/lib/nextPath";
 
 // Trivia de cine (idea de Matías, 2026-08-02, rediseñada 2026-08-03: la
 // película preguntada ahora sale de tu propio historial visto, no de
@@ -45,7 +46,7 @@ export default function Trivia() {
   }, [token]);
 
   useEffect(() => {
-    if (!authLoading && !isAuthenticated) navigate("/login");
+    if (!authLoading && !isAuthenticated) navigate(loginPath());
   }, [authLoading, isAuthenticated, navigate]);
 
   useEffect(() => {

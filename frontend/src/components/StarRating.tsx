@@ -125,6 +125,12 @@ export function StarRating({
     onChange(rating);
   }
 
+  // el navegador se quedó con el gesto (era un scroll): no es un puntaje
+  function onDragCancel() {
+    setDragging(false);
+    setPreview(null);
+  }
+
   const starPx = SIZE_PX[size];
   // cuánto crece el botón invisible más allá del ícono dibujado: vertical
   // repartido arriba/abajo, horizontal solo hacia el borde EXTERNO de cada
@@ -200,11 +206,13 @@ export function StarRating({
         {isCoarsePointer && !disabled && (
           <div
             className="absolute inset-0 z-20 cursor-grab active:cursor-grabbing"
-            style={{ touchAction: "none" }}
+            // pan-y y no none: con none, scrollear la página arrancando sobre las
+            // estrellas no scrolleaba y dejaba un puntaje sin querer
+            style={{ touchAction: "pan-y" }}
             onPointerDown={onDragStart}
             onPointerMove={onDragMove}
             onPointerUp={onDragEnd}
-            onPointerCancel={onDragEnd}
+            onPointerCancel={onDragCancel}
           />
         )}
       </div>

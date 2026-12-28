@@ -314,6 +314,9 @@ export function MovieModal({
   const [recalculating, setRecalculating] = useState(false);
 
   const shown = recalculated ?? rec;
+  // id < 0: semanales, buscador, mapa. No hay una recomendación guardada contra
+  // la que registrar "me interesa", y los botones no hacían nada al tocarlos
+  const canFeedback = rec.id >= 0;
   const displayedWhy = useTypewriterWhy(shown.id, shown.why, seenWhys);
 
   function recalculate() {
@@ -344,6 +347,12 @@ export function MovieModal({
     }
   }
 
+  // las páginas pasan onClose como función inline, distinta en cada render. Con
+  // onClose en las deps, cualquier render de afuera (llegaba el /refine) corría
+  // esto de nuevo: el foco saltaba a "Cerrar" en medio de una reseña y en el
+  // celular el modal volvía arriba de todo.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const previousOverflow = document.body.style.overflow;
@@ -352,7 +361,7 @@ export function MovieModal({
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
       if (event.key !== "Tab" || !dialogRef.current) return;
       const focusable = dialogRef.current.querySelectorAll<HTMLElement>('a[href], button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])');
@@ -373,7 +382,7 @@ export function MovieModal({
       document.removeEventListener("keydown", onKeyDown);
       openerRef.current?.focus();
     };
-  }, [onClose]);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -401,7 +410,8 @@ export function MovieModal({
           if (body.rating_source === "import" || body.rating_source === "star") {
             setRatingDraft(body.user_rating);
           }
-          setReviewDraft(body.user_review ?? "");
+          // si ya empezó a escribir, lo suyo gana: los detalles tardan 1-2s
+          setReviewDraft((draft) => draft || (body.user_review ?? ""));
         }
       })
       .catch(() => undefined)
@@ -431,7 +441,7 @@ export function MovieModal({
       >
         <div className="flex justify-between items-baseline border-b-2 border-foreground px-6 py-4">
           <span className="font-mono text-[10px] uppercase tracking-widest">
-            {t("modal.detail")} · {rec.id}
+            {t("modal.detail")}
           </span>
           <button ref={closeRef} type="button" onClick={onClose} aria-label={t("modal.close")} className="font-mono text-xs hover:text-accent p-2 -m-2">
             {t("common.close")} ×
@@ -458,11 +468,17 @@ export function MovieModal({
               {rec.title}
             </h2>
             <div className="font-mono text-xs text-muted-foreground uppercase tracking-widest mb-6">
-              {shown.year}
-              {shown.kind === "series" ? ` · ${t("common.show")}` : ""}
-              {shown.vote_average != null ? ` · ★ ${shown.vote_average.toFixed(1)}` : ""}
-              {" · "}
-              {recalculating ? (
+              {[
+                shown.year || null,
+                shown.kind === "series" ? t("common.show") : null,
+                shown.vote_average != null ? `★ ${shown.vote_average.toFixed(1)}` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+              {/* de solo lectura y sin sesión detrás (tus favoritas de Wrapped):
+                  no hay ningún match que mostrar */}
+              {readOnly && rec.id < 0 && rec.match_score === 50 ? null : " · "}
+              {readOnly && rec.id < 0 && rec.match_score === 50 ? null : recalculating ? (
                 <span className="text-accent">{t("modal.recalculating")}</span>
               ) : isUnknownMatch(shown.match_score) ? (
                 t("match.unknown")
@@ -491,13 +507,13 @@ export function MovieModal({
                 </span>
               )}
             </div>
-            <p className="font-serif text-2xl italic leading-snug text-balance mb-6">
+            {shown.why && <p className="font-serif text-2xl italic leading-snug text-balance mb-6">
               &ldquo;{displayedWhy}
               {displayedWhy.length < shown.why.length && (
                 <span className="inline-block w-2 h-5 -mb-0.5 ml-0.5 bg-accent animate-pulse" />
               )}
               &rdquo;
-            </p>
+            </p>}
 
             {shown.tags.length > 0 && (
               <div className="flex flex-wrap gap-2 mb-6">
@@ -589,7 +605,7 @@ export function MovieModal({
                     {t("modal.notStreaming")}
                   </div>
                 )}
-                <div className="font-mono text-[9px] text-muted-foreground/50 mt-2">{t("modal.justwatch")}</div>
+                <div className="font-mono text-[9px] text-muted-foreground mt-2">{t("modal.justwatch")}</div>
               </div>
             )}
 
@@ -598,29 +614,29 @@ export function MovieModal({
                 {t("modal.whatAboutPick")}
               </p>
               <div className="flex gap-2">
-                <button
+                {canFeedback && <button
                   onClick={() => onFeedback("interested")}
                   className={`${btn} ${feedback === "interested" ? "bg-foreground text-background border-foreground" : "border-foreground/30 hover:border-foreground"}`}
                 >
                   {t("modal.interested")}
-                </button>
+                </button>}
                 <button
                   onClick={() => setShowRateMenu((v) => !v)}
                   className={`${btn} ${feedback === "seen" ? "bg-secondary border-foreground" : "border-foreground/30 hover:border-foreground"}`}
                 >
                   {t("modal.alreadySeen")}
                 </button>
-                <button
+                {canFeedback && <button
                   onClick={() => onFeedback("not_interested")}
                   className={`${btn} ${feedback === "not_interested" ? "bg-accent text-accent-foreground border-accent" : "border-foreground/30 hover:border-foreground"}`}
                 >
                   {t("modal.notInterested")}
-                </button>
+                </button>}
               </div>
               {/* #5: el feedback entrena la próxima tanda, dicho en el momento */}
-              <p className="font-mono text-[9px] uppercase tracking-wider text-muted-foreground/60 mt-2">
+              {canFeedback && <p className="font-mono text-[9px] uppercase tracking-wider text-muted-foreground mt-2">
                 {t("modal.feedbackTrains")}
-              </p>
+              </p>}
               {showRateMenu && (
                 <div className="mt-3 border-t border-foreground/10 pt-3">
                   <p className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground mb-2">

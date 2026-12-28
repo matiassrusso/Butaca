@@ -13,10 +13,18 @@ import { useLang } from "@/lib/i18n";
 // sin saberlo hasta que ya perdió el historial.
 
 export function AccountBanner() {
-  const { user, token, loading } = useAuth();
+  const { user, token, loading, offline } = useAuth();
   const [dismissed, setDismissed] = useState(false);
   const [sending, setSending] = useState(false);
   const { t } = useLang();
+
+  if (offline) {
+    return (
+      <Banner>
+        <span role="status">{t("home.banner.offline")}</span>
+      </Banner>
+    );
+  }
 
   if (loading || !user) return null;
 
