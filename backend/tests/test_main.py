@@ -3740,8 +3740,9 @@ def test_embeddings_move_the_match_score_of_the_engine(monkeypatch) -> None:
     ).json()["recommendations"]
 
     by_title = {item["title"]: item["match_score"] for item in picks}
-    assert by_title["Cerca Del Gusto"] > by_title["Lejos Del Gusto"]
     assert picks[0]["title"] == "Cerca Del Gusto"
+    # lejos del gusto baja, o directamente no llega al piso de /recommend
+    assert by_title.get("Lejos Del Gusto", 0) < by_title["Cerca Del Gusto"]
 
 
 def test_recommend_survives_an_embedding_failure(monkeypatch) -> None:
@@ -4311,3 +4312,59 @@ def test_usernames_that_only_look_different_are_rejected() -> None:
             json={"username": username, "password": "supersecreta", "email": "a@b.com"},
         )
         assert response.status_code == 422
+
+
+def test_seen_but_unrated_titles_stay_excluded_after_the_import(monkeypatch) -> None:
+    """watched.csv se usaba solo en el request del import: "Mi perfil" después
+    recomendaba películas marcadas como vistas (6 de 6 en la auditoría)."""
+    monkeypatch.setattr("backend.app.main.catalog.CATALOG", [
+        {"title": title, "year": 2020, "kind": "movie", "tags": ["dark", "psychological"]}
+        for title in ("Vista Sin Puntuar", "Nunca Vista")
+    ])
+    headers = _auth_headers("vistas")
+    rows = "".join(f"Vieja {n},5,dark psychological\n" for n in range(12))
+    _post_zip(headers, zip_files={
+        "ratings.csv": "Name,Rating,Review\n" + rows,
+        "watched.csv": "Date,Name,Year,Letterboxd URI\n2024,Vista Sin Puntuar,2020,u\n",
+    })
+
+    picks = client.post("/recommend/profile", headers=headers, json={"refine": False}).json()
+
+    assert [item["title"] for item in picks["recommendations"]] == ["Nunca Vista"]
+
+
+def test_a_varied_watchlist_does_not_cancel_not_interested(monkeypatch) -> None:
+    from collections import Counter
+
+    captured = {}
+    real = main_module.recommend
+
+    def spy(*args, **kwargs):
+        captured.setdefault("preferred", kwargs.get("preferred_tags"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(main_module, "recommend", spy)
+    monkeypatch.setattr(main_module, "_watchlist_preference_tags", lambda _u: Counter(animated=5, dark=3))
+    monkeypatch.setattr(main_module.db, "get_feedback_signals", lambda _u: {
+        "seen_titles": [], "interested": [],
+        "not_interested": [{"title": f"Anime {n}", "tags": ["animated"]} for n in range(3)],
+    })
+
+    client.post("/recommend/manual", headers=_auth_headers("rechaza"), json={"ratings": _MANUAL_RATINGS, "refine": False})
+
+    assert captured["preferred"]["dark"] == 3
+    assert captured["preferred"]["animated"] == 0
+
+
+def test_weekly_picks_survive_a_restart(monkeypatch) -> None:
+    from backend.app import tmdb_client
+
+    monkeypatch.setenv("TMDB_API_KEY", "fake")
+    first = [{"title": f"Semana {n}", "year": 2020, "kind": "movie", "tags": ["dark"], "tmdb_id": n} for n in range(5)]
+    db.save_weekly_picks(tmdb_client.iso_week_key(), first)
+    tmdb_client._WEEKLY_TRENDING_CACHE.clear()  # proceso recién arrancado, y sin red
+
+    response = client.get("/weekly")
+
+    assert {item["title"] for item in response.json()["recommendations"]} == {p["title"] for p in first}
+    tmdb_client._WEEKLY_TRENDING_CACHE.clear()

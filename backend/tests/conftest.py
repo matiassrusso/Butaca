@@ -128,3 +128,10 @@ def clear_daily_usage():
     from backend.app import main
 
     main._DAILY_USAGE.clear()
+
+
+@pytest.fixture(autouse=True)
+def forget_weekly_picks(monkeypatch):
+    from backend.app import main
+
+    monkeypatch.setattr(main, "_weekly_ready", "")

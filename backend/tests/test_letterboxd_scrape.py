@@ -112,7 +112,8 @@ def test_fetch_diary_gives_rewatch_bonus_for_repeated_titles(monkeypatch) -> Non
 
     ratings, _ = ls.fetch_letterboxd_diary("someone")
 
-    assert [(r.title, r.rating) for r in ratings] == [("Casino", 4.0 + ls.REWATCH_BONUS)]
+    assert [(r.title, r.rating) for r in ratings] == [("Casino", 4.0)]
+    assert ratings[0].taste_rating == 4.0 + ls.REWATCH_BONUS  # el puntaje mostrado no cambia
 
 
 def test_fetch_diary_caps_rewatch_bonus_at_five(monkeypatch) -> None:

@@ -489,6 +489,27 @@ def _adjust_match_scores(heuristic: RecommendResponse) -> RecommendResponse:
     return heuristic.model_copy(update={"recommendations": nudged})
 
 
+_WEEKLY_LOCK = threading.Lock()
+_weekly_ready = ""  # semana ya leída de la base (o guardada) por este proceso
+
+
+def _weekly_titles() -> list[dict]:
+    global _weekly_ready
+    week = tmdb_client.iso_week_key()
+    if _weekly_ready == week:
+        return tmdb_client.fetch_weekly_trending()
+    with _WEEKLY_LOCK:
+        stored = db.get_weekly_picks(week)
+        if stored:
+            tmdb_client.seed_weekly_trending(week, stored)
+        picks = tmdb_client.fetch_weekly_trending()
+        if picks and not stored:
+            db.save_weekly_picks(week, picks)
+        if picks:
+            _weekly_ready = week
+        return picks
+
+
 @app.get("/weekly", response_model=RecommendResponse)
 def weekly_picks(
     user: sqlite3.Row | None = Depends(auth.get_optional_user),
@@ -511,7 +532,7 @@ def weekly_picks(
     if not tmdb_client.is_configured():
         raise HTTPException(status_code=503, detail=errors.msg("tmdb_unconfigured", lang))
     try:
-        trending = tmdb_client.fetch_weekly_trending()
+        trending = _weekly_titles()
     except tmdb_client.TmdbError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     if not trending:
@@ -535,7 +556,8 @@ def weekly_picks(
         ratings, mood="", catalog=trending, also_seen=frozenset(), profile=profile,
         exclude_seen=False, min_score=0, lang=lang,
     )
-    heuristic = _adjust_match_scores(heuristic)
+    if not (profile or {}).get("genre_affinity"):  # el motor ya usa el voto de TMDb
+        heuristic = _adjust_match_scores(heuristic)
 
     if user and ratings and llm_client.is_configured():
         # veredicto async (2026-08-03): predict_fit síncrono medía ~7s reales
@@ -613,7 +635,8 @@ def title_verdict(
     )
     if not heuristic.recommendations:
         raise HTTPException(status_code=502, detail=errors.msg("title_unanalyzable", lang))
-    heuristic = _adjust_match_scores(heuristic)
+    if not (profile or {}).get("genre_affinity"):  # el motor ya usa el voto de TMDb
+        heuristic = _adjust_match_scores(heuristic)
 
     if ratings and llm_client.is_configured() and _llm_allowed(user["id"]):
         try:
@@ -1323,7 +1346,9 @@ def _enrich_loved_ratings_with_genre_tags(ratings: list[RatedItem]) -> None:
     would flip its genre into a false positive."""
     if not tmdb_client.is_configured():
         return
-    loved = sorted((r for r in ratings if r.rating >= 4), key=lambda r: r.rating, reverse=True)
+    loved = sorted(
+        (r for r in ratings if r.taste_rating >= 4), key=lambda r: r.taste_rating, reverse=True
+    )
     loved = loved[:TASTE_TAG_LOOKUP_CAP]
     if not loved:
         return
@@ -1502,7 +1527,7 @@ def _finish_recommend(
     selected_static_options = [key for key in selected_genres if key in GENRE_OPTIONS]
     selected_vibe_tags = [key for key in selected_genres if key in vibe_labels]
     required_any_groups = tuple(
-        [frozenset(GENRE_OPTIONS[key]) for key in selected_static_options]
+        [frozenset({f"opt:{key}"}) for key in selected_static_options]
         + [frozenset({tag}) for tag in selected_vibe_tags]
     )
     if mode == "genres" and not required_any_groups:
@@ -1532,6 +1557,7 @@ def _finish_recommend(
                 for item in ratings
             ],
         )
+        db.save_seen_titles(user["id"], set(extra_seen))
 
     # el historial completo del usuario, sin importar la fuente (zip,
     # username, manual) — hoisted acá arriba porque tanto el perfil como la
@@ -1636,6 +1662,10 @@ def _finish_recommend(
     extra_seen = set(extra_seen) | set(feedback["seen_titles"]) | {
         item["title"] for item in feedback["not_interested"]
     }
+    if not ephemeral:
+        # lo visto sin puntuar de un import anterior: antes se usaba solo en ESE
+        # request, y "Mi perfil" recomendaba 6 de 6 películas ya vistas
+        extra_seen |= db.get_seen_titles(user["id"])
     rejected_tags: Counter[str] = Counter()
     for item in feedback["not_interested"]:
         rejected_tags.update(item["tags"])
@@ -1649,9 +1679,13 @@ def _finish_recommend(
     # _watchlist_preference_tags. No en modo watchlist (ahí la watchlist ES el
     # pool) ni en ephemeral (/together no tiene watchlist propia).
     if not ephemeral and mode != "watchlist":
-        preferred_tags.update(_watchlist_preference_tags(user["id"]))
+        soft = _watchlist_preference_tags(user["id"])
         # las victorias del juego "¿cuál te gustó más?" también empujan gusto
-        preferred_tags.update(_pairwise_preference_tags(user["id"]))
+        soft.update(_pairwise_preference_tags(user["id"]))
+        # ...pero no contra un "no me interesa" explícito y repetido: con una
+        # watchlist variada casi todos los tags cruzaban el umbral y cancelaban
+        # todos los rechazos (recommender: preferido le gana a rechazado)
+        preferred_tags.update({tag: n for tag, n in soft.items() if rejected_tags[tag] < 2})
 
     # exclude titles already recommended to this user before, so hitting
     # "nuevos picks" and regenerating with the same source+mood surfaces
@@ -2065,7 +2099,9 @@ def recommend_titles_together(
         friend_ratings = _rebuild_ratings(friend_account["id"])
         # "vista sin puntuar" del lado Butaca: el mismo feedback status="seen"
         # que ya usa recommend() para el propio usuario (ver db.get_feedback_signals)
-        friend_seen = set(db.get_feedback_signals(friend_account["id"])["seen_titles"])
+        friend_seen = set(
+            db.get_feedback_signals(friend_account["id"])["seen_titles"]
+        ) | db.get_seen_titles(friend_account["id"])
     else:
         try:
             friend_ratings, friend_seen = letterboxd_scrape.fetch_letterboxd_diary(friend_name)
@@ -2100,9 +2136,11 @@ def recommend_titles_together(
 
     return _finish_recommend(
         list(merged.values()),
-        # lo que el amigo vio sin puntuar: no llega por `ratings`, así que sin
-        # esto podría salir recomendado algo que él ya vio
-        friend_seen,
+        # lo que cualquiera de los dos vio sin puntuar: no llega por `ratings`,
+        # así que sin esto podría salir recomendado algo ya visto
+        set(friend_seen)
+        | db.get_seen_titles(user["id"])
+        | set(db.get_feedback_signals(user["id"])["seen_titles"]),
         mood,
         "profile",
         kind_filter,

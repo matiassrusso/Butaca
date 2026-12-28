@@ -286,6 +286,8 @@ _WHY_TEMPLATES = {
         "mood": "tiene {phrase}, la vibra '{mood}' que pediste hoy",
         "genre": "cae dentro de {phrase}, el género que elegiste",
         "director": "la dirige {director}, uno de tus directores más repetidos",
+        "director_once": "la dirige {director}, que ya te gustó antes",
+        "because": "va por el lado de «{title}», que te gustó",
         "actors": "tiene a {actors}, que ya te viene gustando",
         "decade": "es de los {decade}s, la década que más consumís",
         "fallback_tags": "es una apuesta distinta, con aire a {phrase}, para ampliar tu mapa",
@@ -304,6 +306,8 @@ _WHY_TEMPLATES = {
         "mood": "has {phrase}, the '{mood}' vibe you asked for today",
         "genre": "falls under {phrase}, the genre you picked",
         "director": "is directed by {director}, one of your most repeated directors",
+        "director_once": "is directed by {director}, whose work you've liked before",
+        "because": "sits close to \"{title}\", which you liked",
         "actors": "has {actors}, who you've been liking lately",
         "decade": "is from the {decade}s, the decade you watch most",
         "fallback_tags": "is a different bet, with a hint of {phrase}, to widen your map",
@@ -339,7 +343,7 @@ def _profile_signals(profile: dict | None) -> tuple[set[str], set[str], int | No
     if not profile:
         return set(), set(), None
     directors = {d["name"] for d in profile.get("top_directors", [])}
-    actors = {a["name"] for a in profile.get("top_actors", [])}
+    actors = {a["name"] for a in profile.get("top_actors", []) if a["count"] >= 2 or "genre_affinity" not in profile}
     decades = profile.get("decade_breakdown", [])
     top_decade = max(decades, key=lambda d: d["count"])["decade"] if decades else None
     return directors, actors, top_decade
@@ -355,8 +359,8 @@ def _find_reference_title(
     # pedido de Matías (2026-08-03): esa comparación tiene que significar algo.
     wins = win_counts or {}
     loved = sorted(
-        (item for item in ratings if item.rating >= 4),
-        key=lambda i: (i.rating, wins.get(_normalize(i.title), 0)),
+        (item for item in ratings if item.taste_rating >= 4),
+        key=lambda i: (i.taste_rating, wins.get(_normalize(i.title), 0)),
         reverse=True,
     )
     for item in loved:
@@ -385,8 +389,8 @@ def positive_tags_from_text(text: str) -> set[str]:
 
 def summarize_taste(ratings: list[RatedItem], mood: str, lang: str = "es") -> str:
     templates = _WHY_TEMPLATES[normalize_lang(lang)]
-    loved = [item for item in ratings if item.rating >= 4]
-    disliked = [item for item in ratings if item.rating <= 2.5]
+    loved = [item for item in ratings if item.taste_rating >= 4]
+    disliked = [item for item in ratings if item.taste_rating <= 2.5]
 
     if not ratings:
         base = templates["summary_empty"]
@@ -410,7 +414,7 @@ def _collect_preference_tags(ratings: list[RatedItem]) -> tuple[set[str], set[st
 
     for item in ratings:
         review = _normalize(item.review)
-        if item.rating >= 4:
+        if item.taste_rating >= 4:
             positive_tags.update(positive_tags_from_text(item.review))
             positive_tags.update(
                 tag for user_tag in item.tags if (tag := _normalize(user_tag)) in known_tags
@@ -418,7 +422,7 @@ def _collect_preference_tags(ratings: list[RatedItem]) -> tuple[set[str], set[st
         for hint, tags in NEGATIVE_HINTS.items():
             if hint in review:
                 negative_tags.update(tags)
-        if item.rating <= 2:
+        if item.taste_rating <= 2:
             negative_tags.update(["loud"])
 
     return set(positive_tags), set(negative_tags)
@@ -532,6 +536,8 @@ def recommend(
     mood_text = _normalize(mood)
     mood_tags = POSITIVE_HINTS.get(mood_text, [mood_text]) if mood_text else []
     profile_directors, profile_actors, top_decade = _profile_signals(profile)
+    genre_affinity = (profile or {}).get("genre_affinity") or {}
+    director_counts = {d["name"]: d["count"] for d in (profile or {}).get("top_directors", [])}
     # only tags the user rejected 2+ times count: a single "no me interesa"
     # shouldn't blacklist a whole genre off the user's own taste profile — the
     # threshold is the guard against overreacting to one-off dismissals.
@@ -573,7 +579,14 @@ def recommend(
             continue
 
         tags = set(item["tags"])
-        if required_any_tags and not (tags & required_any_tags):
+        # "opt:horror" = TMDb lo devolvió PARA esa opción. Por tag no alcanza:
+        # terror, crimen y bélica comparten "dark", y pedir terror + crimen
+        # daba seis de crimen que "cubrían" las dos
+        groups_hit = tags | {
+            f"opt:{key}"
+            for key in item.get("_options") or [k for k, t in GENRE_OPTIONS.items() if tags & set(t)]
+        }
+        if required_any_tags and not (groups_hit & required_any_tags):
             continue
 
         # director/actor/decade signal from the persisted taste profile —
@@ -593,7 +606,9 @@ def recommend(
         # either way; sign carries direction.
         tag_count = max(len(tags), 1)
         points = 0.0
-        points += 30 * len(tags & positive_tags) / tag_count
+        points += (7.5 if genre_affinity else 30) * len(tags & positive_tags) / tag_count
+        if genre_affinity and item.get("genres"):
+            points += 12.5 * sum(genre_affinity.get(g, 0.0) for g in item["genres"]) / len(item["genres"])
         points -= 25 * len(tags & negative_tags) / tag_count
         points -= 15 * len(tags & effective_rejected) / tag_count
         points += 15 * len(tags & effective_preferred) / tag_count
@@ -605,20 +620,37 @@ def recommend(
             # una sola opción de un tag daba 7.5 puntos -> match_score 59,
             # justo abajo de MIN_MATCH_SCORE=60 -> se descartaba siempre.
             # 1 opción -> 62, 2 -> 73 (verificado con la fórmula de abajo).
-            matched_options = sum(1 for group in required_any_groups if tags & group)
+            matched_options = sum(1 for group in required_any_groups if groups_hit & group)
             points += 20 * min(matched_options, 2) / 2
         if item["kind"] == "series" and pool_has_movies:
             points -= 4
-        if matched_director:
-            points += 25
-        points += 10 * min(len(matched_actors), 2)
-        if matched_decade:
-            points += 8
+        if genre_affinity:
+            # mitad de los pesos viejos: hay más señales y si no todo da 96%
+            if matched_director:
+                points += 12.5 if director_counts[matched_director] >= 2 else 4
+            points += 5 * min(len(matched_actors), 2)
+            if matched_decade:
+                points += 4
+            # Pesos elegidos escondiendo un tercio de lo amado en 9 perfiles y
+            # midiendo cuánto aparece en los primeros 18 (2026-12-28). Subir la
+            # nota general de 5 a 7.5 no mejoraba los aciertos (71 contra 73 de
+            # 192) y llenaba todas las listas con el mismo top de IMDb: 27
+            # títulos repetidos en 3 o más perfiles, contra 6 así.
+            points += 4 * min(item.get("_support", 0), 4)
+            if points and item.get("vote_count"):
+                points += 5 * ((item.get("vote_average") or 7) - 7)
+                points += 5 * (math.log10(max(item["vote_count"], 100)) - 3.5)
+        else:
+            if matched_director:
+                points += 25
+            points += 10 * min(len(matched_actors), 2)
+            if matched_decade:
+                points += 8
         # parecido semántico con el centro del gusto. Un candidato que no está
         # en el dict (sin tmdb_id, sin embedding, o pool sin señal) suma 0, que
         # en esta escala centrada es "igual que el promedio del pool" — mismo
         # criterio de "no match, no bonus" que director/actor/década.
-        points += EMBEDDING_WEIGHT * affinity.get((item.get("tmdb_id"), item["kind"]), 0.0)
+        points += EMBEDDING_WEIGHT * (0.5 if genre_affinity else 1) * affinity.get((item.get("tmdb_id"), item["kind"]), 0.0)
 
         # affinity % via tanh instead of the old additive-then-clamp: 50 is
         # "no evidence", extra evidence has diminishing returns, and the
@@ -641,7 +673,11 @@ def recommend(
         reasons = []
         matched_positive = tags & positive_tags
         matched_mood = tags & set(mood_tags)
-        matched_genre = tags & required_any_tags if required_any_tags else set()
+        matched_genre = {
+            tag
+            for hit in groups_hit & (required_any_tags or frozenset())
+            for tag in (GENRE_OPTIONS[hit[4:]] if hit.startswith("opt:") else [hit])
+        }
 
         if matched_positive:
             reference = _find_reference_title(taste_ratings, matched_positive, pairwise_win_counts)
@@ -666,7 +702,10 @@ def recommend(
                 )
             )
         if matched_director:
-            reasons.append(templates["director"].format(director=matched_director))
+            key = "director" if director_counts.get(matched_director, 0) >= 2 else "director_once"
+            reasons.append(templates[key].format(director=matched_director))
+        if item.get("_because"):
+            reasons.append(templates["because"].format(title=item["_because"]))
         if matched_actors:
             reasons.append(templates["actors"].format(actors=", ".join(sorted(matched_actors))))
         if matched_decade:
@@ -701,7 +740,7 @@ def recommend(
                     overview=item.get("overview", ""),
                     vote_average=item.get("vote_average"),
                 ),
-                tags,
+                groups_hit,
                 item.get("_source", "profile"),
             )
         )

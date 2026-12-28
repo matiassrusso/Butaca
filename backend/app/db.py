@@ -197,6 +197,21 @@ CREATE TABLE IF NOT EXISTS watchlist_items (
     source TEXT NOT NULL DEFAULT 'import'
 );
 
+-- Lo que figura como visto sin puntaje (watched.csv, o una entrada del diario
+-- sin estrellas): nunca se recomienda, no dice nada del gusto.
+CREATE TABLE IF NOT EXISTS seen_titles (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    title TEXT NOT NULL,
+    PRIMARY KEY (user_id, title)
+);
+
+-- Las 5 de la semana son las mismas para todos durante toda la semana: en
+-- memoria, cada reinicio del servidor las cambiaba.
+CREATE TABLE IF NOT EXISTS weekly_picks (
+    week TEXT PRIMARY KEY,
+    picks_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS title_embeddings (
     tmdb_id INTEGER NOT NULL,
     kind TEXT NOT NULL,
@@ -375,6 +390,21 @@ CREATE TABLE IF NOT EXISTS watchlist_items (
     -- 'import' (watchlist.csv, se reemplaza en cada zip) o 'butaca' (botón
     -- "La quiero ver", no la toca ningún import)
     source TEXT NOT NULL DEFAULT 'import'
+);
+
+-- Lo que figura como visto sin puntaje (watched.csv, o una entrada del diario
+-- sin estrellas): nunca se recomienda, no dice nada del gusto.
+CREATE TABLE IF NOT EXISTS seen_titles (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    title TEXT NOT NULL,
+    PRIMARY KEY (user_id, title)
+);
+
+-- Las 5 de la semana son las mismas para todos durante toda la semana: en
+-- memoria, cada reinicio del servidor las cambiaba.
+CREATE TABLE IF NOT EXISTS weekly_picks (
+    week TEXT PRIMARY KEY,
+    picks_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS title_embeddings (
@@ -953,6 +983,7 @@ def delete_user_completely(user_id: int, username: str) -> None:
         conn.execute("DELETE FROM site_feedback WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM taste_profiles WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM watchlist_items WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM seen_titles WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM email_verification_tokens WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM password_reset_tokens WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
@@ -1245,7 +1276,7 @@ def save_recommendations(session_id: int, user_id: int, mood: str, items: list[d
     return ids
 
 
-def get_recently_recommended_titles(user_id: int, limit: int = 100) -> list[str]:
+def get_recently_recommended_titles(user_id: int, limit: int = 300) -> list[str]:
     with get_connection() as conn:
         rows = conn.execute(
             "SELECT title FROM recommendations_served WHERE user_id = ? "
@@ -1719,6 +1750,37 @@ def get_vibe_clusters(level: int | None = None, min_size: int = 0) -> list[dict]
         {**dict(row), "sample_titles": json.loads(row["sample_titles"] or "[]")}
         for row in rows
     ]
+
+
+def save_seen_titles(user_id: int, titles: set[str]) -> None:
+    if not titles:
+        return
+    with get_connection() as conn:
+        conn.executemany(
+            "INSERT INTO seen_titles (user_id, title) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            [(user_id, title) for title in sorted({t.strip().lower() for t in titles if t.strip()})],
+        )
+
+
+def get_seen_titles(user_id: int) -> set[str]:
+    with get_connection() as conn:
+        rows = conn.execute("SELECT title FROM seen_titles WHERE user_id = ?", (user_id,)).fetchall()
+    return {row["title"] for row in rows}
+
+
+def get_weekly_picks(week: str) -> list[dict] | None:
+    with get_connection() as conn:
+        row = conn.execute("SELECT picks_json FROM weekly_picks WHERE week = ?", (week,)).fetchone()
+    return json.loads(row["picks_json"]) if row is not None else None
+
+
+def save_weekly_picks(week: str, picks: list[dict]) -> None:
+    # DO NOTHING: si dos procesos arrancan a la vez, vale la primera tanda
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO weekly_picks (week, picks_json) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            (week, json.dumps(picks)),
+        )
 
 
 def save_watchlist_items(user_id: int, titles: list[str]) -> None:

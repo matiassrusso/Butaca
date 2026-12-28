@@ -1,4 +1,5 @@
 import datetime
+import http.client
 import json
 import logging
 import os
@@ -8,7 +9,7 @@ import urllib.request
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 
 from .recommender import PICK_OPTIONS, positive_tags_from_text
 
@@ -20,7 +21,7 @@ DISCOVER_TV_URL = "https://api.themoviedb.org/3/discover/tv"
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"
 REQUEST_TIMEOUT = 5
 CACHE_TTL_SECONDS = 5 * 60
-CACHE_MAX_ENTRIES = 32
+CACHE_MAX_ENTRIES = 256
 
 # TMDb's movie genre ids are stable, publicly documented constants, so we
 # hardcode the id -> our tag vocabulary mapping instead of fetching and
@@ -202,7 +203,7 @@ SEARCH_TV_URL = "https://api.themoviedb.org/3/search/tv"
 # a title's matched genres/year/credits don't change, so these are cached
 # much longer than discover pages
 TITLE_CACHE_TTL_SECONDS = 24 * 60 * 60
-TITLE_CACHE_MAX_ENTRIES = 500
+TITLE_CACHE_MAX_ENTRIES = 5000
 
 _DISCOVER_CACHE: OrderedDict[tuple[str, str, int], tuple[float, list[dict]]] = OrderedDict()
 _SEARCH_CACHE: OrderedDict[str, tuple[float, dict | None]] = OrderedDict()
@@ -299,7 +300,7 @@ def _get_json(url: str) -> dict:
     try:
         with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT) as response:
             return json.loads(response.read())
-    except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
         raise TmdbError(f"No pude consultar TMDb: {exc}") from exc
 
 
@@ -349,11 +350,19 @@ def _map_result(
         "backdrop_path": _image_url(raw.get("backdrop_path"), "w780"),
         "overview": overview,
         "vote_average": raw.get("vote_average"),
+        "vote_count": raw.get("vote_count") or 0,
     }
 
 
 def _now_monotonic() -> float:
     return time.monotonic()
+
+
+def _touch(cache: OrderedDict, key) -> None:
+    try:
+        cache.move_to_end(key)
+    except KeyError:  # otro thread la evictó entre el .get y acá; el valor ya lo tenemos
+        pass
 
 
 def _clone_items(items: list[dict]) -> list[dict]:
@@ -373,7 +382,7 @@ def _get_cached_discover_page(cache_key: tuple[str, str, int]) -> list[dict] | N
         _DISCOVER_CACHE.pop(cache_key, None)
         return None
 
-    _DISCOVER_CACHE.move_to_end(cache_key)
+    _touch(_DISCOVER_CACHE, cache_key)
     return _clone_items(items)
 
 
@@ -467,7 +476,7 @@ def _resolve_keyword_id(name: str) -> int | None:
     if cached is not None:
         expires_at, result = cached
         if expires_at > _now_monotonic():
-            _KEYWORD_ID_CACHE.move_to_end(cache_key)
+            _touch(_KEYWORD_ID_CACHE, cache_key)
             return result
         _KEYWORD_ID_CACHE.pop(cache_key, None)
 
@@ -493,7 +502,7 @@ def _get_cached_option_page(cache_key: tuple[str, str, int]) -> list[dict] | Non
     if expires_at <= _now_monotonic():
         _OPTION_CACHE.pop(cache_key, None)
         return None
-    _OPTION_CACHE.move_to_end(cache_key)
+    _touch(_OPTION_CACHE, cache_key)
     return _clone_items(items)
 
 
@@ -558,6 +567,7 @@ def _fetch_option_for_kind(option: dict, kind: str, pages: int, api_key: str) ->
             # estampar el tag de la opción encima de lo que haya inferido
             # _map_result -- este es el paso que reemplaza al post-filtro
             mapped["tags"] = sorted(set(mapped["tags"]) | set(option["tags"]))
+            mapped["_options"] = [option["key"]]
             mapped_page.append(mapped)
 
         _store_cached_option_page(cache_key, mapped_page)
@@ -597,16 +607,13 @@ def fetch_candidates_for_options(keys: list[str], kind_filter: str = "both", pag
 
     combined: list[dict] = [item for page_items in pages_per_job for item in page_items]
 
-    seen: set[tuple[str, str]] = set()
-    deduped: list[dict] = []
+    by_key: dict[tuple, dict] = {}
     for item in combined:
-        key = (item["kind"], item["title"].strip().lower())
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(item)
-
-    return deduped
+        kept = by_key.setdefault((item["kind"], item["tmdb_id"]), item)
+        if kept is not item:  # salió en dos opciones: cuenta para las dos
+            kept["_options"] = kept["_options"] + item["_options"]
+            kept["tags"] = sorted(set(kept["tags"]) | set(item["tags"]))
+    return list(by_key.values())
 
 
 WEEKLY_TRENDING_URL = "https://api.themoviedb.org/3/trending/movie/week"
@@ -632,7 +639,7 @@ WEEKLY_CLASSIC_DECADES = [1970, 1980, 1990, 2000, 2010]
 _WEEKLY_TRENDING_CACHE: dict[str, list[dict]] = {}
 
 
-def _iso_week_key() -> str:
+def iso_week_key() -> str:
     year, week, _ = datetime.datetime.now(datetime.timezone.utc).isocalendar()
     return f"{year}-W{week:02d}"
 
@@ -646,10 +653,13 @@ def _fetch_trending_movies(api_key: str, seen_ids: set[int], count: int) -> list
     picks: list[dict] = []
     if count <= 0:
         return picks
+    today = datetime.date.today().isoformat()
     for page in range(1, WEEKLY_TRENDING_MAX_PAGES + 1):
         params = {"api_key": api_key, "language": "en-US", "page": page}
         data = _get_json(f"{WEEKLY_TRENDING_URL}?{urllib.parse.urlencode(params)}")
         for raw in data.get("results", []):
+            if (raw.get("release_date") or "") > today:
+                continue  # trending incluye trailers de lo que todavía no se estrenó
             result = _map_result(raw, "movie", GENRE_ID_TAG_MAP)
             if result is None or result["tmdb_id"] in seen_ids:
                 continue
@@ -678,8 +688,14 @@ def _fetch_weekly_classics(api_key: str, seen_ids: set[int], count: int) -> list
         "primary_release_date.lte": f"{decade + 9}-12-31",
     }
     data = _get_json(f"{DISCOVER_URL}?{urllib.parse.urlencode(params)}")
+    results = data.get("results", [])
+    if results:
+        # cada vuelta completa de décadas avanza en la lista: arrancando siempre
+        # del primero, en todo el año rotaban las mismas 10 películas
+        offset = (_iso_week_number() // len(WEEKLY_CLASSIC_DECADES)) * count % len(results)
+        results = results[offset:] + results[:offset]
     picks: list[dict] = []
-    for raw in data.get("results", []):
+    for raw in results:
         result = _map_result(raw, "movie", GENRE_ID_TAG_MAP)
         if result is None or result["tmdb_id"] in seen_ids:
             continue
@@ -736,7 +752,7 @@ def fetch_weekly_trending() -> list[dict]:
     if not api_key:
         raise TmdbError("TMDB_API_KEY no configurada.")
 
-    cache_key = _iso_week_key()
+    cache_key = iso_week_key()
     cached = _WEEKLY_TRENDING_CACHE.get(cache_key)
     if cached is not None:
         return _clone_items(cached)
@@ -760,14 +776,19 @@ def fetch_weekly_trending() -> list[dict]:
     # dando el mismo match_score a los 5 (reportado por Matías, 2026-07-31:
     # "todas dan 81%"). Mismo enriquecimiento que ya reciben los candidatos
     # de /recommend (fetch_personalized_candidates) — acá nunca se aplicaba.
-    for item in mapped:
-        _enrich_with_keyword_tags(item, "movie")
+    _enrich_candidates(mapped, "movie", with_credits=True)
 
     # una sola semana vigente a la vez — no hace falta un LRU con TTL, la
     # semana vieja simplemente no se vuelve a pedir nunca más
     _WEEKLY_TRENDING_CACHE.clear()
     _WEEKLY_TRENDING_CACHE[cache_key] = mapped
     return _clone_items(mapped)
+
+
+def seed_weekly_trending(week: str, picks: list[dict]) -> None:
+    """Restaura las 5 de la semana desde la base después de un reinicio."""
+    _WEEKLY_TRENDING_CACHE.clear()
+    _WEEKLY_TRENDING_CACHE[week] = picks
 
 
 def fetch_catalog_stats() -> dict:
@@ -863,7 +884,7 @@ def fetch_watch_providers(tmdb_id: int, kind: str = "movie") -> dict:
     if cached is not None:
         expires_at, result = cached
         if expires_at > _now_monotonic():
-            _WATCH_PROVIDERS_CACHE.move_to_end(cache_key)
+            _touch(_WATCH_PROVIDERS_CACHE, cache_key)
             return result
         # .pop(..., None) not del: the detail modal can open concurrently, so
         # another request may have already evicted this expired key.
@@ -899,6 +920,10 @@ def fetch_watch_providers(tmdb_id: int, kind: str = "movie") -> dict:
     return result
 
 
+def _title_key(text: str | None) -> str:
+    return "".join(ch for ch in (text or "").casefold() if ch.isalnum())
+
+
 def _search_one(
     url: str,
     kind: str,
@@ -919,9 +944,21 @@ def _search_one(
     if not results:
         return None
 
-    raw = results[0]
     title_field = "title" if kind == "movie" else "name"
     date_field = "release_date" if kind == "movie" else "first_air_date"
+    raw = results[0]
+    if year is not None:
+        # con año filtrado, results[0] puede ser OTRA película de ese año ("The
+        # Witch" 2015 -> "The Last Witch Hunter"): sin título exacto, no hay match
+        raw = next(
+            (
+                r for r in results
+                if _title_key(title) in (_title_key(r.get(title_field)), _title_key(r.get(f"original_{title_field}")))
+            ),
+            None,
+        )
+        if raw is None:
+            return None
     date_value = raw.get(date_field) or ""
     if len(date_value) < 4:
         return None
@@ -967,7 +1004,7 @@ def search_title(title: str, year: int | None = None) -> dict | None:
     if cached is not None:
         expires_at, result = cached
         if expires_at > _now_monotonic():
-            _SEARCH_CACHE.move_to_end(cache_key)
+            _touch(_SEARCH_CACHE, cache_key)
             return result.copy() if result else None
         # .pop(..., None) not del: this runs concurrently across threads
         # (build_taste_profile matches titles in parallel), so another
@@ -1121,10 +1158,10 @@ def fetch_title_by_id(tmdb_id: int, kind: str = "movie") -> dict | None:
 
     cache_key = (kind, tmdb_id)
     cached = _TITLE_BY_ID_CACHE.get(cache_key)
-    if cache_key in _TITLE_BY_ID_CACHE:
+    if cached is not None:
         expires_at, result = cached
         if expires_at > _now_monotonic():
-            _TITLE_BY_ID_CACHE.move_to_end(cache_key)
+            _touch(_TITLE_BY_ID_CACHE, cache_key)
             return result.copy() if result else None
         _TITLE_BY_ID_CACHE.pop(cache_key, None)
 
@@ -1171,6 +1208,7 @@ def fetch_title_by_id(tmdb_id: int, kind: str = "movie") -> dict | None:
                 "backdrop_path": _image_url(raw.get("backdrop_path"), "w780"),
                 "overview": overview,
                 "vote_average": raw.get("vote_average"),
+                "vote_count": raw.get("vote_count") or 0,
                 "runtime": raw.get("runtime") or next(iter(raw.get("episode_run_time") or []), None),
             }
 
@@ -1226,6 +1264,24 @@ def fetch_similar_titles(tmdb_id: int, kind: str = "movie") -> list[dict]:
     return mapped[:SIMILAR_TITLES_LIMIT]
 
 
+def _parse_taste_credits(data: dict) -> dict:
+    # los ids viajan para no volver a buscar a la persona por nombre
+    directors = [m for m in data.get("crew", []) if m.get("job") == "Director" and m.get("name")]
+    cast = sorted(data.get("cast", []), key=lambda member: member.get("order", 999))
+    actors = [member for member in cast if member.get("name")][:3]
+    return {
+        "director": directors[0]["name"] if directors else None,
+        "actors": [member["name"] for member in actors],
+        "person_ids": {m["name"]: m["id"] for m in directors[:1] + actors if m.get("id")},
+    }
+
+
+def _parse_keywords(data: dict) -> list[str]:
+    # /movie devuelve el array bajo "keywords", /tv bajo "results"
+    raw = data.get("keywords") or data.get("results") or []
+    return [name.strip() for entry in raw if (name := entry.get("name"))]
+
+
 def fetch_taste_credits(tmdb_id: int, kind: str = "movie") -> dict:
     """Director + top-3 billed cast for one title, for the taste profile
     aggregation. Kept separate from fetch_credits (used by the detail modal)
@@ -1252,18 +1308,7 @@ def fetch_taste_credits(tmdb_id: int, kind: str = "movie") -> dict:
     url = f"https://api.themoviedb.org/3/{endpoint}/{tmdb_id}/credits?api_key={api_key}"
     data = _get_json(url)
 
-    director = next(
-        (
-            member["name"]
-            for member in data.get("crew", [])
-            if member.get("job") == "Director" and member.get("name")
-        ),
-        None,
-    )
-    cast = sorted(data.get("cast", []), key=lambda member: member.get("order", 999))
-    actors = [member["name"] for member in cast if member.get("name")][:3]
-
-    result = {"director": director, "actors": actors}
+    result = _parse_taste_credits(data)
     _TASTE_CREDITS_CACHE[cache_key] = (_now_monotonic() + TITLE_CACHE_TTL_SECONDS, result)
     _TASTE_CREDITS_CACHE.move_to_end(cache_key)
     while len(_TASTE_CREDITS_CACHE) > TITLE_CACHE_MAX_ENTRIES:
@@ -1302,11 +1347,7 @@ def fetch_keywords(tmdb_id: int, kind: str = "movie") -> list[str]:
     url = f"https://api.themoviedb.org/3/{endpoint}/{tmdb_id}/keywords?api_key={api_key}"
     data = _get_json(url)
 
-    # /movie/{id}/keywords devuelve el array bajo "keywords", /tv/{id}/keywords
-    # bajo "results" — mismo path, distinto nombre de campo. Se leen los dos en
-    # vez de ramificar por kind.
-    raw = data.get("keywords") or data.get("results") or []
-    names = [name.strip() for entry in raw if (name := entry.get("name"))]
+    names = _parse_keywords(data)
 
     _KEYWORDS_CACHE[cache_key] = (_now_monotonic() + TITLE_CACHE_TTL_SECONDS, names)
     _KEYWORDS_CACHE.move_to_end(cache_key)
@@ -1327,7 +1368,7 @@ def fetch_certification(tmdb_id: int, kind: str = "movie") -> dict:
     if cached is not None:
         expires_at, result = cached
         if expires_at > _now_monotonic():
-            _CERTIFICATION_CACHE.move_to_end(cache_key)
+            _touch(_CERTIFICATION_CACHE, cache_key)
             return result.copy()
         _CERTIFICATION_CACHE.pop(cache_key, None)
 
@@ -1421,7 +1462,31 @@ def _enrich_with_keyword_tags(item: dict, kind: str) -> None:
     )
 
 
+def _prefetch_extras(tmdb_id: int, kind: str) -> None:
+    """Credits + keywords en UN request (append_to_response), dejados en los dos
+    caches que leen fetch_taste_credits y fetch_keywords. Si falla no pasa nada:
+    cada una vuelve a su propio endpoint."""
+    key = (kind, tmdb_id)
+    if key in _TASTE_CREDITS_CACHE and key in _KEYWORDS_CACHE:
+        return
+    api_key = os.environ.get("TMDB_API_KEY")
+    try:
+        data = _get_json(
+            f"https://api.themoviedb.org/3/{_tmdb_endpoint_kind(kind)}/{tmdb_id}"
+            f"?api_key={api_key}&language=en-US&append_to_response=credits,keywords"
+        )
+    except TmdbError:
+        return
+    if "credits" not in data or "keywords" not in data:
+        return
+    expires = _now_monotonic() + TITLE_CACHE_TTL_SECONDS
+    _TASTE_CREDITS_CACHE[key] = (expires, _parse_taste_credits(data["credits"]))
+    _KEYWORDS_CACHE[key] = (expires, _parse_keywords(data["keywords"]))
+
+
 def _enrich_candidate(item: dict, kind: str, with_credits: bool) -> None:
+    if with_credits:
+        _prefetch_extras(item["tmdb_id"], kind)
     if with_credits:
         # credits y keywords son enriquecimientos independientes: que falle
         # uno no tiene que saltear el otro para el mismo item (esto era un
@@ -1436,14 +1501,16 @@ def _enrich_candidate(item: dict, kind: str, with_credits: bool) -> None:
     _enrich_with_keyword_tags(item, kind)
 
 
-def _enrich_candidates(items: list[dict], kind: str, with_credits: bool = False) -> None:
+def _enrich_candidates(
+    items: list[dict], kind: str, with_credits: bool = False, cap: int = CREDITS_ENRICH_CAP
+) -> None:
     """In place sobre los primeros CREDITS_ENRICH_CAP; el orden de `items` no
     se toca. En paralelo porque en prod son ~200 llamadas a TMDb por perfil
     frío (~16s en serie): cada item es un dict distinto y los caches toleran
     la carrera (ver fetch_keywords), así que no hace falta lock."""
     with ThreadPoolExecutor(max_workers=ENRICH_WORKERS) as pool:
         # list(): re-lanza acá cualquier excepción no-TmdbError, igual que el loop de antes
-        list(pool.map(lambda item: _enrich_candidate(item, kind, with_credits), items[:CREDITS_ENRICH_CAP]))
+        list(pool.map(lambda item: _enrich_candidate(item, kind, with_credits), items[:cap]))
 
 
 def enrich_with_keyword_tags(item: dict, kind: str = "movie") -> None:
@@ -1451,7 +1518,7 @@ def enrich_with_keyword_tags(item: dict, kind: str = "movie") -> None:
     /weekly, expuesto para un título suelto (el del buscador). Sin esto ese
     título se puntúa con menos señal que el resto y su match_score no es
     comparable con el de las otras pantallas."""
-    _enrich_with_keyword_tags(item, kind)
+    _enrich_candidate(item, kind, with_credits=True)
 
 
 def _resolve_person_id(name: str, expected_department: str | None = None) -> int | None:
@@ -1472,7 +1539,7 @@ def _resolve_person_id(name: str, expected_department: str | None = None) -> int
     if cached is not None:
         expires_at, result = cached
         if expires_at > _now_monotonic():
-            _PERSON_CACHE.move_to_end(cache_key)
+            _touch(_PERSON_CACHE, cache_key)
             return result
         # .pop(..., None) not del: same concurrent-eviction race as the
         # other caches in this module now that callers run in a thread pool.
@@ -1502,7 +1569,7 @@ def _get_cached_personalized(cache_key: tuple) -> list[dict] | None:
         # other caches in this module now that callers run in a thread pool.
         _PERSONALIZED_CACHE.pop(cache_key, None)
         return None
-    _PERSONALIZED_CACHE.move_to_end(cache_key)
+    _touch(_PERSONALIZED_CACHE, cache_key)
     return _clone_items(items)
 
 
@@ -1557,6 +1624,12 @@ def _fetch_personalized_discover(
     mapped: list[dict] = []
     for page in range(start_page, start_page + pages):
         data = _get_json(f"{url}?{urllib.parse.urlencode({**params, 'page': page})}")
+        total_pages = data.get("total_pages") or 0
+        if page > total_pages > 0:
+            # consulta angosta (series: 3 a 6 páginas en total): dar la vuelta
+            # adentro de lo que existe en vez de traer una página vacía
+            page = (page - 1) % total_pages + 1
+            data = _get_json(f"{url}?{urllib.parse.urlencode({**params, 'page': page})}")
         mapped.extend(
             result
             for raw in data.get("results", [])
@@ -1567,6 +1640,55 @@ def _fetch_personalized_discover(
 
     _store_cached_personalized(cache_key, mapped)
     return mapped
+
+
+DISTINCTIVE_GENRES = 2
+DIRECTOR_POOLS = 6
+MOVIE_ENRICH_CAP = 80  # un request por título (append_to_response)
+# piso propio, igual que el picker: acá no se elige por género sino por alguien
+# que esta persona ya ama. Con 3000 quedan 3 películas de Tarkovski y 1 de Bergman
+MIN_VOTE_COUNT_DIRECTOR = 300
+MIN_VOTE_COUNT_SEED = 200
+
+
+def _fetch_director_films(person: dict, api_key: str) -> list[dict]:
+    cache_key = ("director", person["id"])
+    cached = _get_cached_personalized(cache_key)
+    if cached is not None:
+        return cached
+    params = {
+        "api_key": api_key, "language": "en-US", "sort_by": "vote_average.desc",
+        "vote_count.gte": MIN_VOTE_COUNT_DIRECTOR, "include_adult": "false", "with_crew": person["id"],
+    }
+    try:
+        data = _get_json(f"{DISCOVER_URL}?{urllib.parse.urlencode(params)}")
+    except TmdbError:
+        return []
+    items = [m for raw in data.get("results", []) if (m := _map_result(raw)) is not None]
+    for item in items:
+        item["_source"] = "profile"
+        item["_by"] = person["name"]
+    _store_cached_personalized(cache_key, items)
+    return items
+
+
+def _fetch_seed_recommendations(seed: dict) -> list[dict]:
+    """Lo que TMDb recomienda a partir de UN título amado (mismo endpoint que
+    fetch_similar_titles, por el mismo motivo)."""
+    cache_key = ("seed", seed["tmdb_id"])
+    cached = _get_cached_personalized(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        similar = fetch_similar_titles(seed["tmdb_id"], "movie")
+    except TmdbError:
+        return []
+    items = [item for item in similar if item["vote_count"] >= MIN_VOTE_COUNT_SEED]
+    for item in items:
+        item["_source"] = "profile"
+        item["_because"] = seed["title"]
+    _store_cached_personalized(cache_key, items)
+    return items
 
 
 def fetch_personalized_candidates(
@@ -1591,108 +1713,83 @@ def fetch_personalized_candidates(
         raise TmdbError("TMDB_API_KEY no configurada.")
 
     genre_names = [g["genre"] for g in profile.get("genre_breakdown", [])[:3]]
+    affinity = profile.get("genre_affinity") or {}
+    # lo que distingue a esta persona, no lo que más se repite en el cine:
+    # Drama encabeza el conteo bruto de casi cualquiera
+    distinctive = [g for g, v in sorted(affinity.items(), key=lambda kv: -kv[1])[:DISTINCTIVE_GENRES] if v > 0]
     decade_breakdown = profile.get("decade_breakdown", [])
     top_decade = max(decade_breakdown, key=lambda d: d["count"])["decade"] if decade_breakdown else None
 
-    person_candidates = [(d["name"], "Directing") for d in profile.get("top_directors", [])[:3]]
-    person_candidates += [(a["name"], "Acting") for a in profile.get("top_actors", [])[:3]]
-    person_ids: list[int] = []
-    for name, department in person_candidates:
+    people = [(d, "Directing") for d in profile.get("top_directors", [])[:3]]
+    people += [(a, "Acting") for a in profile.get("top_actors", [])[:3]]
+
+    def _person_id(pair: tuple[dict, str]) -> int | None:
+        person, department = pair
+        if person.get("id"):
+            return person["id"]
         try:
-            person_id = _resolve_person_id(name, department)
+            return _resolve_person_id(person["name"], department)
         except TmdbError:
-            continue
-        if person_id is not None:
-            person_ids.append(person_id)
+            return None
+
+    with ThreadPoolExecutor(max_workers=ENRICH_WORKERS) as pool:
+        person_ids = [pid for pid in pool.map(_person_id, people) if pid is not None]
 
     has_profile_signal = bool(genre_names) or bool(person_ids) or top_decade is not None
+    movie_genre_ids = [GENRE_NAME_ID_MAP[name] for name in genre_names if name in GENRE_NAME_ID_MAP]
 
-    candidates: list[dict] = []
-
+    # cada fuente es una función sin argumentos: independientes entre sí, van en
+    # paralelo, y el orden de la lista es el orden del pool
+    jobs: list = []
     if has_profile_signal and kind_filter in ("movie", "both"):
-        movie_genre_ids = [GENRE_NAME_ID_MAP[name] for name in genre_names if name in GENRE_NAME_ID_MAP]
-        # pasadas de precisión: angostas a propósito (la de acá abajo pide
-        # género Y persona en la misma película), así que se quedan en una
-        # página — medido, la query combinada tiene 2-3 páginas EN TOTAL, pedir
-        # la 7 devuelve vacío.
-        movie_pools = [
-            _fetch_personalized_discover(
-                DISCOVER_URL, "movie", GENRE_ID_TAG_MAP, movie_genre_ids, person_ids,
-                top_decade, api_key, pages=1,
+        def _movies(genre_ids, people_ids, decade, first=1, pages=1):
+            return lambda: _fetch_personalized_discover(
+                DISCOVER_URL, "movie", GENRE_ID_TAG_MAP, genre_ids, people_ids, decade, api_key, first, pages=pages,
             )
-        ]
+
+        jobs.append(_movies(movie_genre_ids, person_ids, top_decade))
         if movie_genre_ids and person_ids:
-            # pasada solo-por-género, que es la que tiene margen de verdad:
-            # medido contra TMDb, género+década da ~7.500 títulos en ~376
-            # páginas, mientras que las dos pasadas angostas de arriba se
-            # agotan en la primera. Sin esto, un perfil con directores/actores
-            # conocidos NUNCA veía una consulta ancha — el pool entero salía de
-            # queries con with_people, y de ahí "solo 4 películas en todo el
-            # mundo" (Matías, 2026-08-07). Es la única que pagina en profundidad.
-            movie_pools.append(
-                _fetch_personalized_discover(
-                    DISCOVER_URL, "movie", GENRE_ID_TAG_MAP, movie_genre_ids, [],
-                    top_decade, api_key, start_page,
-                )
-            )
+            jobs.append(_movies(movie_genre_ids, [], top_decade, start_page, PERSONALIZED_PAGES))
         if person_ids:
-            # with_genres and with_people combine with AND (confirmed in
-            # docs/(C) research-tmdb-discover-personalization.md and again
-            # here empirically): the pool above requires the profile's top
-            # genre AND a favorite person on the same movie, so a director's
-            # films outside that genre never show up — verified live against
-            # a Christopher Nolan profile, where The Dark Knight/Inception/
-            # Memento (not tagged "Drama") were missing from that first call
-            # and only appeared once with_genres was dropped here. Without
-            # them in the pool, recommend()'s director/actor bonus (the only
-            # way past the ~86% ceiling with 4/4 tags + decade) almost never
-            # fires. This second, people-only pass finds movies that
-            # genuinely are by/with the favorite person regardless of genre.
-            movie_pools.append(
-                _fetch_personalized_discover(
-                    DISCOVER_URL, "movie", GENRE_ID_TAG_MAP, [], person_ids,
-                    top_decade, api_key, pages=1,
-                )
-            )
-        for movies in movie_pools:
-            _enrich_candidates(movies, "movie", with_credits=True)
-            candidates.extend(movies)
-
+            jobs.append(_movies([], person_ids, top_decade))
+        jobs += [_movies([GENRE_NAME_ID_MAP[g]], [], None, start_page, 2) for g in distinctive]
+        jobs += [
+            lambda d=d: _fetch_director_films(d, api_key)
+            for d in profile.get("top_directors", [])[:DIRECTOR_POOLS] if d.get("id")
+        ]
+        jobs += [lambda seed=seed: _fetch_seed_recommendations(seed) for seed in profile.get("seeds", [])]
     if has_profile_signal and kind_filter in ("series", "both"):
-        # with_people isn't supported on /discover/tv (confirmed empirically
-        # — the param is silently ignored), so series only get genre/decade bias
+        # with_people no existe en /discover/tv: género y década nada más
         tv_genre_ids = [TV_GENRE_NAME_ID_MAP[name] for name in genre_names if name in TV_GENRE_NAME_ID_MAP]
-        series = _fetch_personalized_discover(
-            DISCOVER_TV_URL, "series", TV_GENRE_ID_TAG_MAP, tv_genre_ids, [],
-            top_decade, api_key, start_page,
-        )
-        # los keywords, a diferencia de with_people, SÍ funcionan en /tv — así
-        # que este es el primer enriquecimiento por item que reciben las series
-        _enrich_candidates(series, "series")
-        candidates.extend(series)
+        jobs.append(lambda: _fetch_personalized_discover(
+            DISCOVER_TV_URL, "series", TV_GENRE_ID_TAG_MAP, tv_genre_ids, [], top_decade, api_key, start_page,
+        ))
 
-    exploration = fetch_candidates(mood, pages=1)
-    for item in exploration:
-        item["_source"] = "exploration"
-    # antes solo profile/series recibían keyword tags, así que la exploration
-    # nunca competía en igualdad de condiciones en el scoring de recommend().
-    # fetch_candidates devuelve "movies + series" (movies siempre primero), así
-    # que cortar por CREDITS_ENRICH_CAP sobre la lista combinada dejaba a las
-    # series de exploration sin enriquecer siempre que hubiera >= cap movies
-    # (el caso normal) — se aplica el cap por separado, igual que profile/series.
-    exploration_movies = [item for item in exploration if item["kind"] == "movie"]
-    exploration_series = [item for item in exploration if item["kind"] == "series"]
-    _enrich_candidates(exploration_movies, "movie")
-    _enrich_candidates(exploration_series, "series")
-    candidates.extend(exploration)
+    def _exploration() -> list[dict]:
+        items = [i for i in fetch_candidates(mood, pages=1) if kind_filter in ("both", i["kind"])]
+        for item in items:
+            item["_source"] = "exploration"
+        return items
 
-    seen: set[tuple[str, str]] = set()
-    deduped: list[dict] = []
-    for item in candidates:
-        key = (item["kind"], item["title"].strip().lower())
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(item)
+    with ThreadPoolExecutor(max_workers=ENRICH_WORKERS) as pool:
+        batches = list(pool.map(lambda job: job(), jobs + [_exploration]))
 
+    # deduplicar ANTES de enriquecer: así cada título se paga una vez y el tope
+    # alcanza para todo el pool, no para los primeros 30 de cada fuente
+    by_key: dict[tuple[str, int], dict] = {}
+    for item in (item for batch in batches for item in batch):
+        kept = by_key.setdefault((item["kind"], item["tmdb_id"]), item)
+        if item.get("_by"):
+            kept["_by"] = item["_by"]
+        kept["_support"] = kept.get("_support", 0) + (1 if item.get("_because") else 0)
+        if item.get("_because"):
+            kept.setdefault("_because", item["_because"])
+    deduped = list(by_key.values())
+
+    movies = [item for item in deduped if item["kind"] == "movie"]
+    # sort estable: lo que más títulos amados respaldan entra seguro al tope
+    # (y lo de un director amado, que si no llega sin el dato que lo justifica)
+    movies.sort(key=lambda item: -(item["_support"] + (2 if item.get("_by") else 0)))
+    _enrich_candidates(movies, "movie", with_credits=True, cap=MOVIE_ENRICH_CAP)
+    _enrich_candidates([item for item in deduped if item["kind"] == "series"], "series")
     return deduped

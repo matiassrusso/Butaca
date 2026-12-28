@@ -29,6 +29,14 @@ class RatedItem(BaseModel):
     # remake y su original eran el mismo título, y buscarla en TMDb devolvía la
     # que estuviera más de moda.
     year: int | None = None
+    # Señal extra por haberla visto más de una vez. Aparte del puntaje a
+    # propósito: sumársela convertía un 4 en un 5 que la persona nunca puso, y
+    # así se mostraba en el historial y se lo citaba el agente.
+    boost: float = Field(default=0, ge=0, le=5)
+
+    @property
+    def taste_rating(self) -> float:
+        return min(5.0, self.rating + self.boost)
 
 
 class RecommendRequest(BaseModel):

@@ -47,9 +47,9 @@ def test_build_taste_profile_aggregates_genres_decades_and_people(monkeypatch) -
     assert profile["decade_breakdown"] == [
         {"decade": 2010, "count": 2},
     ]
-    assert {"name": "George Miller", "count": 1} in profile["top_directors"]
-    assert {"name": "Spike Jonze", "count": 1} in profile["top_directors"]
-    assert {"name": "Tom Hardy", "count": 1} in profile["top_actors"]
+    assert {"name": "George Miller", "count": 1, "id": None} in profile["top_directors"]
+    assert {"name": "Spike Jonze", "count": 1, "id": None} in profile["top_directors"]
+    assert {"name": "Tom Hardy", "count": 1, "id": None} in profile["top_actors"]
 
 
 def test_build_taste_profile_skips_titles_that_error_on_search(monkeypatch) -> None:
@@ -107,6 +107,8 @@ def test_build_taste_profile_handles_empty_history() -> None:
         "decade_breakdown": [],
         "top_directors": [],
         "top_actors": [],
+        "genre_affinity": {},
+        "seeds": [],
     }
 
 
@@ -133,7 +135,7 @@ def test_build_taste_profile_caps_credits_lookups_below_match_cap(monkeypatch) -
     monkeypatch.setattr(tmdb_client, "fetch_taste_credits", fake_credits)
 
     watched = [
-        {"title": f"Movie {i}", "rating": float(i), "review": "", "created_at": "x"}
+        {"title": f"Movie {i}", "rating": 4.5, "review": "", "created_at": "x"}
         for i in range(5)
     ]
 
@@ -141,3 +143,35 @@ def test_build_taste_profile_caps_credits_lookups_below_match_cap(monkeypatch) -
 
     assert profile["matched_count"] == 5
     assert len(credit_calls) == 2
+
+
+def test_disliked_titles_do_not_become_favorite_people(monkeypatch) -> None:
+    """Tres películas de Ryan Gosling con 1,5 lo volvían "tu actor favorito"."""
+    monkeypatch.setattr(
+        tmdb_client, "search_title",
+        lambda title: {"tmdb_id": len(title), "title": title, "year": 2010, "kind": "movie",
+                       "genres": ["Terror"] if title.startswith("Buena") else ["Romance"]},
+    )
+    monkeypatch.setattr(
+        tmdb_client, "fetch_taste_credits",
+        lambda tmdb_id, kind: {"director": None, "actors": ["Alguien"], "person_ids": {"Alguien": tmdb_id}},
+    )
+    watched = [{"title": "Buena" + "a" * n, "rating": 5.0} for n in range(4)]
+    watched += [{"title": "Mala" + "a" * (n + 10), "rating": 1.5} for n in range(6)]
+
+    profile = taste_profile.build_taste_profile(watched)
+
+    assert profile["top_actors"][0]["count"] == 4
+    assert [g["genre"] for g in profile["genre_breakdown"]] == ["Terror"]
+    assert profile["genre_affinity"]["Terror"] > 0 > profile["genre_affinity"]["Romance"]
+
+
+def test_a_long_history_still_reports_what_was_hated(monkeypatch) -> None:
+    monkeypatch.setattr(taste_profile, "MAX_TITLES_TO_MATCH", 10)
+    monkeypatch.setattr(taste_profile, "_match_title", lambda item: (item, item))
+    watched = [{"title": f"b{n}", "rating": 5.0} for n in range(50)]
+    watched += [{"title": f"m{n}", "rating": 1.0} for n in range(5)]
+
+    ratings = [item["rating"] for item, _ in taste_profile.match_titles(watched)]
+
+    assert len(ratings) == 10 and ratings.count(1.0) == 2

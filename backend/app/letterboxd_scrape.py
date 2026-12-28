@@ -123,7 +123,7 @@ def fetch_letterboxd_diary(username: str) -> tuple[list[RatedItem], set[str]]:
             # el mismo título repetido en el feed es un rewatch: señal de gusto
             # más fuerte que una sola vista
             existing = ratings_by_title[key]
-            existing.rating = min(5.0, existing.rating + REWATCH_BONUS)
+            existing.boost = min(5.0, existing.boost + REWATCH_BONUS)
             continue
 
         rating = entry["rating"]

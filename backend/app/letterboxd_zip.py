@@ -172,7 +172,7 @@ def _parse_open_zip(zf: zipfile.ZipFile) -> tuple[list[RatedItem], set[str], int
         if existing is None:
             continue
         if row.get("Rewatch") == "Yes":
-            existing.rating = min(5.0, existing.rating + REWATCH_BONUS)
+            existing.boost = min(5.0, existing.boost + REWATCH_BONUS)
         # diary.csv's "Watched Date" is the actual date the user saw the
         # film, more accurate than ratings.csv's "Date" (date rated)
         watched_date = row.get("Watched Date", "").strip()[:MAX_DATE_LENGTH]

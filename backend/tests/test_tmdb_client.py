@@ -1,3 +1,4 @@
+from urllib.error import URLError
 import io
 import threading
 import time
@@ -369,7 +370,7 @@ def test_map_result_captures_tmdb_id() -> None:
 
 def test_get_json_wraps_network_errors(monkeypatch) -> None:
     def raise_url_error(*args, **kwargs):
-        raise tmdb_client.URLError("boom")
+        raise URLError("boom")
 
     monkeypatch.setattr(tmdb_client.urllib.request, "urlopen", raise_url_error)
 
@@ -568,6 +569,7 @@ def test_fetch_title_by_id_resolves_by_id_no_search(monkeypatch) -> None:
         "backdrop_path": None,
         "overview": "",
         "vote_average": None,
+        "vote_count": 0,
         "runtime": None,
     }
 
@@ -1196,7 +1198,7 @@ def test_fetch_taste_credits_extracts_director_and_top_cast(monkeypatch) -> None
         return {
             "crew": [
                 {"job": "Producer", "name": "Someone Else"},
-                {"job": "Director", "name": "The Director"},
+                {"job": "Director", "name": "The Director", "id": 7},
             ],
             "cast": [
                 {"name": "Third", "order": 2},
@@ -1210,7 +1212,11 @@ def test_fetch_taste_credits_extracts_director_and_top_cast(monkeypatch) -> None
 
     credits = tmdb_client.fetch_taste_credits(42, kind="movie")
 
-    assert credits == {"director": "The Director", "actors": ["First", "Second", "Third"]}
+    assert credits == {
+        "director": "The Director",
+        "actors": ["First", "Second", "Third"],
+        "person_ids": {"The Director": 7},
+    }
 
 
 def test_fetch_keywords_requires_api_key(monkeypatch) -> None:
@@ -1410,8 +1416,8 @@ def test_fetch_weekly_trending_hits_the_real_trending_endpoint(monkeypatch) -> N
     tmdb_client._WEEKLY_TRENDING_CACHE.clear()
 
     def fake_get_json(url: str) -> dict:
-        if "/keywords" in url:
-            return {"keywords": []}
+        if "/keywords" in url or "append_to_response" in url:
+            return {"keywords": {"keywords": []}, "credits": {}}
         if "/discover/movie" in url:
             return {
                 "results": [
