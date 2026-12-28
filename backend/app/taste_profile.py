@@ -44,10 +44,13 @@ def resolve_title(
     if kind == "series":
         # search_title busca película primero: una serie sin id matchearía una
         # peli con nombre parecido
-        return next(
+        found = next(
             (item for item in tmdb_client.search_any_titles(title) if item.get("kind") == "series"),
             None,
         )
+        # el buscador devuelve la ficha corta (sin géneros ni tags): hace falta la
+        # completa, que es la que usan el perfil y el puntaje
+        return tmdb_client.fetch_title_by_id(found["tmdb_id"], "series") if found else None
     if year is not None:
         # el año separa una remake del original. Letterboxd y TMDb no siempre
         # coinciden (festival contra estreno), así que si no aparece se busca sin él

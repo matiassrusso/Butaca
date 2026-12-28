@@ -175,3 +175,33 @@ def test_a_long_history_still_reports_what_was_hated(monkeypatch) -> None:
     ratings = [item["rating"] for item, _ in taste_profile.match_titles(watched)]
 
     assert len(ratings) == 10 and ratings.count(1.0) == 2
+
+
+def test_a_series_without_id_comes_back_with_genres_and_tags(monkeypatch) -> None:
+    """Regresión del 2026-12-28: devolvía el resultado del buscador, que no trae
+    `tags` ni `genres`, y /recommend, /weekly y el veredicto daban 500 a quien
+    hubiera amado una serie guardada sin tmdb_id. Mockea la respuesta de TMDb y
+    no la función, que es lo que dejó pasar el bug."""
+    from backend.app import main
+    from backend.app.models import RatedItem
+
+    monkeypatch.setenv("TMDB_API_KEY", "fake")
+
+    def fake_get_json(url: str) -> dict:
+        if "/search/multi" in url:
+            return {"results": [
+                {"id": 1, "media_type": "movie", "title": "The Wire", "release_date": "2012-01-01"},
+                {"id": 1438, "media_type": "tv", "name": "The Wire", "first_air_date": "2002-06-02"},
+            ]}
+        assert "/tv/1438" in url
+        return {"id": 1438, "name": "The Wire", "first_air_date": "2002-06-02",
+                "genres": [{"id": 80, "name": "Crime"}]}
+
+    monkeypatch.setattr(tmdb_client, "_get_json", fake_get_json)
+    rating = RatedItem(title="The Wire", rating=5, kind="series")
+
+    main._enrich_loved_ratings_with_genre_tags([rating])
+
+    assert rating.tags
+    match = taste_profile.resolve_title("The Wire", "series")
+    assert match["tmdb_id"] == 1438 and match["genres"]
