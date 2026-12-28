@@ -8,8 +8,9 @@ import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from itertools import zip_longest
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Header, Request, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Header, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -89,6 +90,10 @@ DEFAULT_RECOMMEND_DAILY_LIMIT = 20  # per user; protects TMDb/NIM quotas. 0 = of
 # labeling de clusters), y un mensaje cuesta bastante menos que una tanda de
 # picks, así que el número no puede ser el mismo. Conservador a propósito.
 DEFAULT_CHAT_DAILY_LIMIT = 30  # per user; 0 = off.
+LLM_DAILY_LIMIT = 40  # per user, fuera de /chat (que tiene su propio contador)
+GUESTS_PER_IP_DAILY_LIMIT = 30  # alto a propósito: una facultad entera sale por una sola IP
+MAX_BODY_SIZE = 25 * 1024 * 1024  # el zip de 20MB más el resto del form
+ONBOARDING_EXTRA_CAP = 60  # títulos ya puntuados que se suman a la grilla semilla
 DEFAULT_SITE_FEEDBACK_DAILY_LIMIT = 5  # per user or IP; 0 = off.
 WATCHLIST_MATCH_CAP = 60  # how many watchlist titles to resolve against TMDb per request
 MOVEMENT_MEMBER_CAP = 40  # títulos por movimiento elegido que se resuelven contra TMDb
@@ -146,6 +151,7 @@ def _rebuild_ratings(user_id: int) -> list[RatedItem]:
             source=item.get("source", "import"),
             tmdb_id=item.get("tmdb_id"),
             kind=item.get("kind", "movie"),
+            year=item.get("year"),
         )
         for item in db.get_watched_items(user_id)
     ]
@@ -170,6 +176,43 @@ _CHAT_USAGE: dict[int, tuple[str, int]] = {}
 _CHAT_USAGE_LOCK = threading.Lock()
 _SITE_FEEDBACK_USAGE: dict[str, tuple[str, int]] = {}
 _SITE_FEEDBACK_USAGE_LOCK = threading.Lock()
+_DAILY_USAGE: dict[str, tuple[str, int]] = {}
+_DAILY_USAGE_LOCK = threading.Lock()
+
+
+def _spend_daily(key: str, limit: int) -> bool:
+    """Gasta uno del cupo diario de `key`; False si ya no queda. En memoria, con
+    el mismo techo conocido que _CHAT_USAGE."""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with _DAILY_USAGE_LOCK:
+        if len(_DAILY_USAGE) > 10_000:  # no crecer sin techo con keys por IP
+            for old in [k for k, (day, _) in _DAILY_USAGE.items() if day != today]:
+                del _DAILY_USAGE[old]
+        day, count = _DAILY_USAGE.get(key, (today, 0))
+        if day != today:
+            count = 0
+        if count >= limit:
+            return False
+        _DAILY_USAGE[key] = (today, count + 1)
+        return True
+
+
+def _llm_allowed(user_id: int) -> bool:
+    """Cupo por persona para los caminos con LLM que no cuentan como sesión de
+    /recommend (veredicto del buscador, refine, juntos). Groq da ~300 llamadas
+    por día para todo el sitio y un solo invitado podía gastarlas todas. Al
+    agotarse se sigue con el texto del motor, no con un error."""
+    return _spend_daily(f"llm:{user_id}", LLM_DAILY_LIMIT)
+
+
+def _client_ip(request: Request) -> str:
+    # Render está detrás de Cloudflare: request.client es siempre el proxy, así
+    # que todos los visitantes compartían el mismo cupo. CF-Connecting-IP lo
+    # escribe el borde y Cloudflare rechaza al cliente que intente mandarlo;
+    # X-Forwarded-For no sirve, el primer valor lo elige quien hace el request.
+    return request.headers.get("cf-connecting-ip") or (
+        request.client.host if request.client else "unknown"
+    )
 
 
 def _enforce_chat_rate_limit(user_id: int, lang: str = "es") -> None:
@@ -186,6 +229,14 @@ def _enforce_chat_rate_limit(user_id: int, lang: str = "es") -> None:
         _CHAT_USAGE[user_id] = (today, count + 1)
 
 
+def _refund_chat_message(user_id: int) -> None:
+    # si el modelo no contestó, ese mensaje no se cobra
+    with _CHAT_USAGE_LOCK:
+        if user_id in _CHAT_USAGE:
+            day, count = _CHAT_USAGE[user_id]
+            _CHAT_USAGE[user_id] = (day, max(0, count - 1))
+
+
 def _site_feedback_daily_limit() -> int:
     raw = os.environ.get("BUTACA_SITE_FEEDBACK_DAILY_LIMIT", "").strip()
     if not raw:
@@ -196,18 +247,20 @@ def _site_feedback_daily_limit() -> int:
         return DEFAULT_SITE_FEEDBACK_DAILY_LIMIT
 
 
-def _enforce_site_feedback_rate_limit(request: Request, user_id: int | None) -> None:
+def _enforce_site_feedback_rate_limit(
+    request: Request, user_id: int | None, lang: str = "es"
+) -> None:
     limit = _site_feedback_daily_limit()
     if limit <= 0:
         return
-    key = f"user:{user_id}" if user_id is not None else f"ip:{request.client.host if request.client else 'unknown'}"
+    key = f"user:{user_id}" if user_id is not None else f"ip:{_client_ip(request)}"
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with _SITE_FEEDBACK_USAGE_LOCK:
         day, count = _SITE_FEEDBACK_USAGE.get(key, (today, 0))
         if day != today:
             count = 0
         if count >= limit:
-            raise HTTPException(status_code=429, detail="Límite de sugerencias alcanzado. Probá de nuevo mañana.")
+            raise HTTPException(status_code=429, detail=errors.msg("site_feedback_limited", lang))
         _SITE_FEEDBACK_USAGE[key] = (today, count + 1)
 
 
@@ -238,6 +291,25 @@ _ALLOWED_ORIGINS = [
 
 app = FastAPI(title="Butaca API")
 
+
+@app.middleware("http")
+async def guard_requests(request: Request, call_next):
+    """Va declarado ANTES que CORS, así queda adentro: lo que responda desde acá
+    sale con los Access-Control-*. Un exception_handler(Exception) no sirve para
+    eso (Starlette lo corre por fuera de todo middleware), y el browser mostraba
+    "Failed to fetch" en vez del 500."""
+    lang = errors.request_lang(request.headers.get("accept-language"))
+    length = request.headers.get("content-length", "")
+    # antes de leerlo: el body se levantaba entero a memoria antes del 401
+    if length.isdigit() and int(length) > MAX_BODY_SIZE:
+        return JSONResponse(status_code=413, content={"detail": errors.msg("body_too_big", lang)})
+    try:
+        return await call_next(request)
+    except Exception:
+        logger.exception("Unhandled exception on %s %s", request.method, request.url.path)
+        return JSONResponse(status_code=500, content={"detail": errors.msg("server_error", lang)})
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_ALLOWED_ORIGINS,
@@ -257,17 +329,6 @@ async def security_headers(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "no-referrer")  # API JSON, no navega
     return response
-
-
-@app.exception_handler(Exception)
-async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    # ponytail: an exception FastAPI itself doesn't catch (i.e. not an
-    # HTTPException) escapes past CORSMiddleware before it can attach
-    # Access-Control-* headers, so the browser reports "Failed to fetch"
-    # instead of the real 500 — hiding the actual bug behind a network-error
-    # message. Catching it here keeps it inside the CORS layer.
-    logger.exception("Unhandled exception on %s %s", request.method, request.url.path)
-    return JSONResponse(status_code=500, content={"detail": "Error interno del servidor."})
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
@@ -418,7 +479,12 @@ def _adjust_match_scores(heuristic: RecommendResponse) -> RecommendResponse:
     for rec in heuristic.recommendations:
         if rec.match_score != 50 and rec.vote_average is not None:
             nudge = round((rec.vote_average - 7.0) * 3)
-            rec = rec.model_copy(update={"match_score": max(1, min(99, rec.match_score + nudge))})
+            score = max(1, min(99, rec.match_score + nudge))
+            if score == 50:
+                # 50 es el código de "sin evidencia": caer justo ahí mostraba
+                # "Match desconocido" en un título que sí la tiene
+                score = 51 if rec.match_score > 50 else 49
+            rec = rec.model_copy(update={"match_score": score})
         nudged.append(rec)
     return heuristic.model_copy(update={"recommendations": nudged})
 
@@ -549,7 +615,7 @@ def title_verdict(
         raise HTTPException(status_code=502, detail=errors.msg("title_unanalyzable", lang))
     heuristic = _adjust_match_scores(heuristic)
 
-    if ratings and llm_client.is_configured():
+    if ratings and llm_client.is_configured() and _llm_allowed(user["id"]):
         try:
             heuristic = llm_client.predict_fit(user["id"], ratings, heuristic, lang)
         except llm_client.LlmError as exc:
@@ -565,7 +631,9 @@ def _require_admin_token(x_admin_token: str | None) -> None:
     expected = os.environ.get("BUTACA_ADMIN_TOKEN", "").strip()
     if not expected:
         raise HTTPException(status_code=404, detail="No encontrado.")
-    if not x_admin_token or not hmac.compare_digest(x_admin_token, expected):
+    if not x_admin_token or not hmac.compare_digest(
+        x_admin_token.encode("utf-8"), expected.encode("utf-8")
+    ):
         raise HTTPException(status_code=403, detail="Token de administrador inválido.")
 
 
@@ -758,7 +826,15 @@ def backfill_cluster_titles_status(x_admin_token: str | None = Header(default=No
     return _BACKFILL_TITLES_STATE
 
 
-def _issue_email_verification(user_id: int, email: str | None) -> str:
+def _send_mail(label: str, send, *args: str) -> None:
+    try:
+        send(*args)
+        logger.info("%s email sent.", label)
+    except mailer.MailError as exc:
+        logger.warning("%s email failed to send: %s", label, exc)
+
+
+def _issue_email_verification(user_id: int, email: str | None, background: BackgroundTasks) -> str:
     """Generate + persist a verification token and try to email it. Same
     degrade as the password reset flow: without Resend (or without an email on
     file) the mail is skipped and logged; the token is still returned so the
@@ -772,38 +848,52 @@ def _issue_email_verification(user_id: int, email: str | None) -> str:
     elif not email:
         logger.warning("Verification email skipped: el usuario no tiene email cargado.")
     else:
-        try:
-            mailer.send_verification_email(email, token)
-            logger.info("Verification email sent.")
-        except mailer.MailError as exc:
-            logger.warning("Verification email failed to send: %s", exc)
+        # después de responder: con Resend lento, el registro esperaba el mail
+        background.add_task(_send_mail, "Verification", mailer.send_verification_email, email, token)
 
     return token
 
 
+def _validate_new_username(username: str, lang: str) -> None:
+    # "victima " o un nombre con un espacio de ancho cero se ven igual que el
+    # original en pantalla
+    if username != username.strip() or not username.isprintable():
+        raise HTTPException(status_code=422, detail=errors.msg("invalid_username", lang))
+
+
 @app.post("/auth/register", response_model=RegisterResponse, status_code=201)
 def register(
-    payload: RegisterRequest, lang: str = Depends(errors.request_lang)
+    payload: RegisterRequest,
+    background: BackgroundTasks,
+    lang: str = Depends(errors.request_lang),
 ) -> RegisterResponse:
+    _validate_new_username(payload.username, lang)
     if db.get_user_by_username(payload.username) is not None:
         raise HTTPException(status_code=409, detail=errors.msg("user_exists", lang))
 
     password_hash, password_salt = auth.hash_password(payload.password)
-    user_id = db.create_user(payload.username, password_hash, password_salt, payload.email)
+    try:
+        user_id = db.create_user(payload.username, password_hash, password_salt, payload.email)
+    except db.IntegrityErrors as exc:  # dos registros a la vez con el mismo nombre
+        raise HTTPException(status_code=409, detail=errors.msg("user_exists", lang)) from exc
     token = auth.create_token()
     db.create_session(token, user_id)
 
-    verification_token = _issue_email_verification(user_id, payload.email)
+    verification_token = _issue_email_verification(user_id, payload.email, background)
     exposed = verification_token if _debug_mode() else None
     return RegisterResponse(token=token, username=payload.username, verification_token=exposed)
 
 
 @app.post("/auth/guest", response_model=AuthResponse, status_code=201)
-def guest_login() -> AuthResponse:
+def guest_login(
+    request: Request, lang: str = Depends(errors.request_lang)
+) -> AuthResponse:
     """Cuenta real (mismo user/session que login/register) con username
     generado y sin password recuperable — reusa todo el resto de la app
     (perfil, historial, juegos) sin pedirle nada al usuario. Si limpia el
     localStorage pierde el acceso: no hay flujo de "reclamar" esta cuenta."""
+    if not _spend_daily(f"guest:{_client_ip(request)}", GUESTS_PER_IP_DAILY_LIMIT):
+        raise HTTPException(status_code=429, detail=errors.msg("too_many_guests", lang))
     username = f"invitado-{secrets.token_hex(4)}"
     password_hash, password_salt = auth.hash_password(secrets.token_urlsafe(24))
     user_id = db.create_user(username, password_hash, password_salt, None, is_guest=True)
@@ -870,6 +960,7 @@ def google_login(
 @app.post("/auth/claim", response_model=AuthResponse)
 def claim_guest_account(
     payload: RegisterRequest,
+    background: BackgroundTasks,
     user: sqlite3.Row = Depends(auth.get_current_user),
     lang: str = Depends(errors.request_lang),
 ) -> AuthResponse:
@@ -879,13 +970,19 @@ def claim_guest_account(
     if not user["is_guest"]:
         raise HTTPException(status_code=409, detail=errors.msg("account_exists", lang))
 
+    _validate_new_username(payload.username, lang)
     existing = db.get_user_by_username(payload.username)
     if existing is not None and existing["id"] != user["id"]:
         raise HTTPException(status_code=409, detail=errors.msg("user_exists", lang))
 
     password_hash, password_salt = auth.hash_password(payload.password)
-    db.claim_guest_account(user["id"], payload.username, password_hash, password_salt, payload.email)
-    _issue_email_verification(user["id"], payload.email)
+    try:
+        db.claim_guest_account(
+            user["id"], payload.username, password_hash, password_salt, payload.email
+        )
+    except db.IntegrityErrors as exc:
+        raise HTTPException(status_code=409, detail=errors.msg("user_exists", lang)) from exc
+    _issue_email_verification(user["id"], payload.email, background)
 
     # sesión nueva por la misma razón que reset_password: la cuenta pasó a
     # tener contraseña, así que los tokens de la etapa de invitado se cortan
@@ -909,13 +1006,14 @@ def login(
         )
 
     user = db.get_user_by_username(payload.username)
+    if user is None:
+        auth.burn_password_check(payload.password)
     if user is None or not auth.verify_password(
         payload.password, user["password_hash"], user["password_salt"]
     ):
-        failed_attempts = (attempt["failed_attempts"] if attempt is not None else 0) + 1
-        lock_seconds = auth.login_lock_seconds(failed_attempts)
-        db.save_login_attempt(payload.username, failed_attempts, now + lock_seconds)
+        lock_seconds = auth.login_lock_seconds(db.record_failed_login(payload.username))
         if lock_seconds:
+            db.lock_login(payload.username, now + lock_seconds)
             raise HTTPException(
                 status_code=429,
                 detail=errors.msg("too_many_attempts", lang, seconds=lock_seconds),
@@ -929,7 +1027,9 @@ def login(
 
 
 @app.post("/auth/forgot-password", response_model=PasswordResetStartResponse)
-def forgot_password(payload: PasswordResetRequest) -> PasswordResetStartResponse:
+def forgot_password(
+    payload: PasswordResetRequest, background: BackgroundTasks
+) -> PasswordResetStartResponse:
     user = db.get_user_by_username(payload.username)
     if user is None:
         return PasswordResetStartResponse(status="ok", reset_token=None)
@@ -943,11 +1043,11 @@ def forgot_password(payload: PasswordResetRequest) -> PasswordResetStartResponse
     elif not user["email"]:
         logger.warning("Password reset email skipped: el usuario no tiene email cargado.")
     else:
-        try:
-            mailer.send_password_reset_email(user["email"], token)
-            logger.info("Password reset email sent.")
-        except mailer.MailError as exc:
-            logger.warning("Password reset email failed to send: %s", exc)
+        # después de responder: además de no esperar, así la demora no delata
+        # qué usuarios existen
+        background.add_task(
+            _send_mail, "Password reset", mailer.send_password_reset_email, user["email"], token
+        )
 
     exposed_token = token if _debug_mode() else None
     return PasswordResetStartResponse(status="ok", reset_token=exposed_token)
@@ -982,11 +1082,12 @@ def verify_email(
 
 @app.post("/auth/verify-email/resend", response_model=PasswordResetStartResponse)
 def resend_verification(
+    background: BackgroundTasks,
     user: sqlite3.Row = Depends(auth.get_current_user),
 ) -> PasswordResetStartResponse:
     if user["email_verified"]:
         return PasswordResetStartResponse(status="ok", reset_token=None)
-    token = _issue_email_verification(user["id"], user["email"])
+    token = _issue_email_verification(user["id"], user["email"], background)
     exposed = token if _debug_mode() else None
     return PasswordResetStartResponse(status="ok", reset_token=exposed)
 
@@ -1042,7 +1143,22 @@ def delete_account(
 ) -> None:
     # re-confirm with the password: a leaked/borrowed session token must not be
     # enough to irreversibly wipe the account
-    if not auth.verify_password(payload.password, user["password_hash"], user["password_salt"]):
+    # Un invitado y una cuenta creada con Google tienen una contraseña al azar que
+    # nadie conoce: pedirla los dejaba sin forma de borrarse. El invitado no
+    # tiene nada mejor que su sesión; Google se reconfirma con un token nuevo.
+    if user["is_guest"]:
+        confirmed = True
+    elif payload.google_access_token and user["google_sub"]:
+        try:
+            profile = google_auth.verify_access_token(payload.google_access_token)
+        except google_auth.GoogleAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        confirmed = profile["sub"] == user["google_sub"]
+    else:
+        confirmed = auth.verify_password(
+            payload.password, user["password_hash"], user["password_salt"]
+        )
+    if not confirmed:
         raise HTTPException(status_code=401, detail=errors.msg("wrong_password", lang))
     db.delete_user_completely(user["id"], user["username"])
 
@@ -1079,7 +1195,7 @@ def taste_profile_endpoint(
     # ~200 TMDb requests on every page load. Only recompute here if none
     # exists yet — pre-feature users, or someone hitting this before their
     # first import — and persist that recompute so future calls hit cache.
-    persisted = db.get_taste_profile(user["id"])
+    persisted = db.get_taste_profile(user["id"], allow_stale=False)
     if persisted is not None:
         return TasteProfileResponse(**persisted)
 
@@ -1214,13 +1330,9 @@ def _enrich_loved_ratings_with_genre_tags(ratings: list[RatedItem]) -> None:
 
     def _match(item: RatedItem) -> tuple[RatedItem, dict | None]:
         try:
-            # el tmdb_id ya resuelto (RSS de username) evita una búsqueda por
-            # texto — más rápido y sin riesgo de matchear un remake homónimo
-            if item.tmdb_id is not None:
-                match = tmdb_client.fetch_title_by_id(item.tmdb_id, "movie")
-                if match:
-                    return item, match
-            return item, tmdb_client.search_title(item.title)
+            return item, taste_profile.resolve_title(
+                item.title, item.kind, item.tmdb_id, item.year
+            )
         except tmdb_client.TmdbError:
             return item, None
 
@@ -1289,14 +1401,21 @@ def _pairwise_preference_tags(user_id: int) -> Counter[str]:
     win_counts = db.get_pairwise_win_counts(user_id)
     if not win_counts or not tmdb_client.is_configured():
         return Counter()
-    tags: Counter[str] = Counter()
-    for title, wins in win_counts.items():
+    # los más ganadores primero, con el mismo tope que la watchlist: en serie y
+    # sin tope eran 100 búsquedas una atrás de otra dentro de un /recommend
+    winners = sorted(win_counts.items(), key=lambda pair: -pair[1])[:WATCHLIST_MATCH_CAP]
+
+    def _tags(title: str) -> list[str]:
         try:
-            match = tmdb_client.search_title(title)
+            return (tmdb_client.search_title(title) or {}).get("tags", [])
         except tmdb_client.TmdbError:
-            continue
-        for tag in (match or {}).get("tags", []):
-            tags[tag] += wins
+            return []
+
+    tags: Counter[str] = Counter()
+    with ThreadPoolExecutor(max_workers=taste_profile.MATCH_WORKERS) as pool:
+        for (_, wins), title_tags in zip(winners, pool.map(_tags, [title for title, _ in winners])):
+            for tag in title_tags:
+                tags[tag] += wins
     return tags
 
 
@@ -1406,7 +1525,10 @@ def _finish_recommend(
         db.save_rated_items(
             user["id"],
             [
-                (item.title, item.rating, item.review, item.watched_date, item.source, item.tmdb_id, item.kind)
+                (
+                    item.title, item.rating, item.review, item.watched_date, item.source,
+                    item.tmdb_id, item.kind, item.year,
+                )
                 for item in ratings
             ],
         )
@@ -1488,7 +1610,7 @@ def _finish_recommend(
                     # (ver tmdb_client.PERSONALIZED_PAGES). Da la vuelta al
                     # llegar al tope de la ventana; para entonces la exclusión
                     # de ya-recomendados ya no tiene casi nada que filtrar.
-                    consumed_pages = len(already_recommended) // 20
+                    consumed_pages = (0 if ephemeral else db.count_recommended(user["id"])) // 20
                     start_page = 1 + (consumed_pages % tmdb_client.PERSONALIZED_PAGE_WINDOW)
                     candidates = tmdb_client.fetch_personalized_candidates(
                         profile, mood, kind_filter, start_page
@@ -1604,7 +1726,11 @@ def _finish_recommend(
             lang=lang,
         )
 
-    use_llm = refine and llm_client.is_configured()
+    # ephemeral no crea sesión, así que no pasa por _enforce_recommend_rate_limit:
+    # sin esto /together y el import de un usuario ajeno no tenían ningún tope
+    use_llm = (
+        refine and llm_client.is_configured() and (not ephemeral or _llm_allowed(user["id"]))
+    )
     candidate_limit = 12 if use_llm else 6
     response = _score(candidates, also_seen, candidate_limit)
 
@@ -1694,7 +1820,7 @@ def _finish_recommend(
 
     refined = False
     if refine and not use_llm:
-        logger.warning("LLM refine skipped: no hay proveedor LLM configurado (GROQ_API_KEY / NVIDIA_API_KEY).")
+        logger.warning("LLM refine skipped: sin proveedor configurado o cupo diario del usuario agotado.")
     elif use_llm:
         try:
             # predict_fit preserves the chosen set. refine_recommendations is
@@ -1808,11 +1934,11 @@ def _finish_recommend(
 
 
 @app.post("/recommend/zip", response_model=RecommendResponse)
-async def recommend_titles_from_zip(
-    mood: str = Form(""),
+def recommend_titles_from_zip(
+    mood: str = Form("", max_length=100),
     mode: str = Form("profile"),
     kind_filter: str = Form("both"),
-    genres: str = Form(""),
+    genres: str = Form("", max_length=500),
     refine: str = Form("1"),
     file: UploadFile = File(...),
     user: sqlite3.Row = Depends(auth.get_current_user),
@@ -1824,14 +1950,17 @@ async def recommend_titles_from_zip(
     if not (file.filename or "").lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail=errors.msg("not_a_zip", lang))
 
-    data = await file.read()
+    # def y no async: lo de abajo bloquea varios segundos (TMDb, base, LLM) y
+    # adentro de un async def congelaba el servidor entero, /health incluido
+    data = file.file.read(MAX_ZIP_SIZE + 1)
     if len(data) > MAX_ZIP_SIZE:
         raise HTTPException(status_code=400, detail=errors.msg("zip_too_big", lang))
 
     try:
         ratings, extra_seen, discarded_rows = letterboxd_zip.parse_letterboxd_zip(data)
     except letterboxd_zip.ZipParseError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        detail = str(exc) if lang == "es" else errors.msg("zip_unreadable", lang)
+        raise HTTPException(status_code=400, detail=detail) from exc
 
     # persist this import's watchlist so "watchlist" mode (this request or a
     # later one) has it. Only overwrite when non-empty, so an export missing
@@ -1849,10 +1978,10 @@ async def recommend_titles_from_zip(
 @app.post("/recommend/letterboxd", response_model=RecommendResponse)
 def recommend_titles_from_letterboxd(
     username: str = Form(...),
-    mood: str = Form(""),
+    mood: str = Form("", max_length=100),
     mode: str = Form("profile"),
     kind_filter: str = Form("both"),
-    genres: str = Form(""),
+    genres: str = Form("", max_length=500),
     refine: str = Form("1"),
     user: sqlite3.Row = Depends(auth.get_current_user),
     lang: str = Depends(errors.request_lang),
@@ -1863,7 +1992,8 @@ def recommend_titles_from_letterboxd(
     try:
         ratings, extra_seen = letterboxd_scrape.fetch_letterboxd_diary(username)
     except letterboxd_scrape.ScrapeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        detail = str(exc) if lang == "es" else errors.msg("letterboxd_unavailable", lang)
+        raise HTTPException(status_code=400, detail=detail) from exc
 
     # Pedido de Matías (2026-07-31): "capaz le estás mostrando la página a algún
     # amigo y pone su usuario y te cambia todos tus ratings de Butaca".
@@ -1888,7 +2018,7 @@ def recommend_titles_from_letterboxd(
 @app.post("/recommend/together", response_model=RecommendResponse)
 def recommend_titles_together(
     friend_username: str = Form(...),
-    mood: str = Form(""),
+    mood: str = Form("", max_length=100),
     kind_filter: str = Form("both"),
     refine: str = Form("1"),
     user: sqlite3.Row = Depends(auth.get_current_user),
@@ -1926,14 +2056,12 @@ def recommend_titles_together(
 
     friend_name = friend_username.strip()
     friend_account = db.get_user_by_username(friend_name)
-    if friend_account is not None:
-        if friend_account["id"] == user["id"]:
-            raise HTTPException(status_code=400, detail=errors.msg("friend_is_yourself", lang))
-        if not friend_account["allow_together"]:
-            raise HTTPException(
-                status_code=400,
-                detail=errors.msg("friend_not_available", lang, name=friend_name),
-            )
+    if friend_account is not None and friend_account["id"] == user["id"]:
+        raise HTTPException(status_code=400, detail=errors.msg("friend_is_yourself", lang))
+    # Con cuenta pero sin permiso NO se corta acá: mucha gente usa el mismo nombre
+    # en los dos sitios, y su diario de Letterboxd es público igual. Antes el error
+    # le sugería "probá con su usuario de Letterboxd", que era el que ya había puesto.
+    if friend_account is not None and friend_account["allow_together"]:
         friend_ratings = _rebuild_ratings(friend_account["id"])
         # "vista sin puntuar" del lado Butaca: el mismo feedback status="seen"
         # que ya usa recommend() para el propio usuario (ver db.get_feedback_signals)
@@ -1944,9 +2072,9 @@ def recommend_titles_together(
         except letterboxd_scrape.ScrapeError as exc:
             # el texto del ScrapeError está hardcodeado en español; lo que ve el
             # usuario tiene que seguir el Accept-Language como todo el resto
+            key = "friend_diary_unavailable" if friend_account is None else "friend_not_available"
             raise HTTPException(
-                status_code=400,
-                detail=errors.msg("friend_diary_unavailable", lang, name=friend_name),
+                status_code=400, detail=errors.msg(key, lang, name=friend_name)
             ) from exc
 
     if not friend_ratings:
@@ -2013,11 +2141,16 @@ def onboarding_titles_endpoint(
     # una sesión anterior vía /onboarding/search, o traídos de un zip/username
     # previo): sin año curado, se resuelven contra TMDb por título solo, mismo
     # best-effort que search_title ya usa en el resto del proyecto
+    # Solo los más recientes: con un historial importado eran miles de búsquedas
+    # (2.500 puntajes, ~50s) para una grilla que nadie recorre entera.
     extra = [
-        {"title": item["title"], "year": None}
+        {
+            "title": item["title"], "year": item["year"],
+            "tmdb_id": item["tmdb_id"], "kind": item["kind"],
+        }
         for item in watched
         if item["title"].strip().lower() not in seed_keys
-    ]
+    ][:ONBOARDING_EXTRA_CAP]
     entries = seeds + extra
 
     matches: dict[str, dict | None] = {}
@@ -2026,7 +2159,13 @@ def onboarding_titles_endpoint(
             try:
                 # el año curado fija la película exacta — sin él, "Toy Story"
                 # resolvía al Toy Story 5 en cartelera, no al de 1995
-                return entry["title"], tmdb_client.search_title(entry["title"], entry.get("year"))
+                return entry["title"], (
+                    taste_profile.resolve_title(
+                        entry["title"], entry["kind"], entry["tmdb_id"], entry["year"]
+                    )
+                    if "kind" in entry
+                    else tmdb_client.search_title(entry["title"], entry["year"])
+                )
             except tmdb_client.TmdbError:
                 return entry["title"], None
 
@@ -2155,28 +2294,39 @@ def _swipe_popular_pool(user_id: int, count: int, kinds: tuple[str, ...] = ("mov
     watched_titles = {item["title"].strip().lower() for item in db.get_watched_items(user_id)}
     seen_titles = watched_titles | db.get_swipe_asked_titles(user_id)
 
-    starts = {kind: db.get_swipe_pool_cursor(user_id, kind) for kind in kinds}
-    cursors = dict(starts)
+    cursors = {kind: db.get_swipe_pool_cursor(user_id, kind) for kind in kinds}
     picked: list[dict] = []
-    for offset in range(SWIPE_POPULAR_MAX_PAGES):
-        if len(picked) >= count:
-            break
-        for kind in kinds:
-            page = starts[kind] + offset
+    # cada formato junta su parte por separado: turnándose por página, la primera
+    # (películas) llenaba sola la tanda y "ambas" nunca mostraba una serie
+    for index, kind in enumerate(kinds):
+        quota = count // len(kinds) + (1 if index < count % len(kinds) else 0)
+        chosen: list[dict] = []
+        for _ in range(SWIPE_POPULAR_MAX_PAGES):
             try:
-                results = tmdb_client.fetch_popular_titles(kind, page)
+                results = tmdb_client.fetch_popular_titles(kind, cursors[kind])
             except tmdb_client.TmdbError:
-                continue
-            cursors[kind] = page + 1
+                break
+            fresh = []
             for item in results:
                 key = item["title"].strip().lower()
-                if key in seen_titles:
-                    continue
-                seen_titles.add(key)
-                picked.append(item)
-    for kind, next_page in cursors.items():
-        db.set_swipe_pool_cursor(user_id, kind, next_page)
-    return picked[:count]
+                if key not in seen_titles:
+                    seen_titles.add(key)
+                    fresh.append(item)
+            room = quota - len(chosen)
+            chosen += fresh[:room]
+            if len(fresh) > room:
+                # sobró algo de esta página: el cursor se queda y la próxima tanda
+                # la termina (lo ya ofrecido lo saltea swipe_asked_titles)
+                break
+            cursors[kind] += 1
+            if len(chosen) >= quota:
+                break
+        picked += chosen
+        db.set_swipe_pool_cursor(user_id, kind, cursors[kind])
+    if len(kinds) > 1:
+        by_kind = [[item for item in picked if item["kind"] == kind] for kind in kinds]
+        picked = [item for pair in zip_longest(*by_kind) for item in pair if item is not None]
+    return picked
 
 
 @app.get("/titles/swipe-batch", response_model=OnboardingTitlesResponse)
@@ -2215,16 +2365,10 @@ def _resolve_watched_title(row: dict) -> dict | None:
     TMDb al vuelo (mismo patrón que /onboarding/titles). El kind es clave: los
     ids de movie y TV en TMDb son espacios separados, así que resolver una
     serie contra /movie/<id> devuelve una peli random (bug real 2026-08)."""
-    kind = row.get("kind") or "movie"
     try:
-        if row.get("tmdb_id"):
-            return tmdb_client.fetch_title_by_id(row["tmdb_id"], kind=kind)
-        if kind == "series":
-            # search_title busca movie primero, así que una serie sin id
-            # matchearía una peli con nombre parecido -- /search/multi respeta el kind
-            matches = tmdb_client.search_any_titles(row["title"])
-            return next((m for m in matches if m.get("kind") == "series"), None)
-        return tmdb_client.search_title(row["title"])
+        return taste_profile.resolve_title(
+            row["title"], row.get("kind") or "movie", row.get("tmdb_id"), row.get("year")
+        )
     except tmdb_client.TmdbError:
         return None
 
@@ -2514,7 +2658,7 @@ def refine_session(
     if not llm_client.is_configured():
         logger.warning("Session refine skipped: no hay proveedor LLM configurado (GROQ_API_KEY / NVIDIA_API_KEY).")
         return heuristic
-    if not recommendations:
+    if not recommendations or not _llm_allowed(user["id"]):
         return heuristic
 
     try:
@@ -2568,7 +2712,7 @@ def movie_details(
     except tmdb_client.TmdbError:
         providers = None
 
-    rated = db.get_preferred_rated_item(user["id"], title, tmdb_id)
+    rated = db.get_preferred_rated_item(user["id"], title, tmdb_id, kind)
     return MovieDetails(
         cast=cast,
         trailer_key=trailer_key,
@@ -2632,6 +2776,7 @@ def submit_site_feedback(
     payload: SiteFeedbackRequest,
     request: Request,
     user: sqlite3.Row | None = Depends(auth.get_optional_user),
+    lang: str = Depends(errors.request_lang),
 ) -> dict[str, str]:
     message = payload.message.strip()
     if not message:
@@ -2639,7 +2784,7 @@ def submit_site_feedback(
 
     email = payload.email.strip()
     user_id = user["id"] if user else None
-    _enforce_site_feedback_rate_limit(request, user_id)
+    _enforce_site_feedback_rate_limit(request, user_id, lang)
     db.save_site_feedback(user_id, message, email)
 
     recipient = os.environ.get("BUTACA_FEEDBACK_EMAIL", "").strip()
@@ -2658,7 +2803,7 @@ def rate_title(
 ) -> dict[str, str | float]:
     """Guarda un rating explícito de Butaca, en pasos de media estrella."""
     existing = db.get_preferred_rated_item(
-        user["id"], payload.title, payload.tmdb_id
+        user["id"], payload.title, payload.tmdb_id, payload.kind
     )
     if existing and existing["source"] == "import":
         return {
@@ -2761,6 +2906,7 @@ def chat(
         # mensaje honesto en vez de un 500 que el frontend muestra como
         # "Failed to fetch"
         logger.warning("Chat LLM failed for user %s: %s", user["id"], exc)
+        _refund_chat_message(user["id"])
         raise HTTPException(status_code=503, detail=errors.msg("chat_unavailable", lang)) from exc
 
     return ChatResponse(reply=reply)

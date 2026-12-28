@@ -121,3 +121,10 @@ def reset_embedding_cooldown(monkeypatch):
     from backend.app import embeddings
 
     monkeypatch.setattr(embeddings, "_skip_until", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def clear_daily_usage():
+    from backend.app import main
+
+    main._DAILY_USAGE.clear()

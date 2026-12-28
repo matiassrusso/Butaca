@@ -41,7 +41,22 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "I couldn't analyze that title.",
     },
     "invalid_kind": {"es": "Tipo de título inválido.", "en": "Invalid title type."},
+    "server_error": {"es": "Error interno del servidor.", "en": "Internal server error."},
+    "body_too_big": {"es": "Eso pesa demasiado.", "en": "That's too large."},
     # ─── Auth ───────────────────────────────────────────────────────────
+    "auth_missing": {"es": "Falta autenticación.", "en": "You need to be signed in."},
+    "session_expired": {
+        "es": "Sesión inválida o expirada.",
+        "en": "Your session is invalid or has expired.",
+    },
+    "too_many_guests": {
+        "es": "Se crearon demasiadas cuentas desde esta conexión. Probá de nuevo mañana.",
+        "en": "Too many accounts were created from this connection. Try again tomorrow.",
+    },
+    "invalid_username": {
+        "es": "El usuario no puede tener espacios al principio o al final ni caracteres invisibles.",
+        "en": "Usernames can't start or end with spaces or contain invisible characters.",
+    },
     "user_exists": {"es": "Ese usuario ya existe.", "en": "That username is taken."},
     "account_exists": {
         "es": "Esta cuenta ya está registrada.",
@@ -118,6 +133,18 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Upload the .zip that Letterboxd exports.",
     },
     "zip_too_big": {"es": "Ese zip es demasiado grande.", "en": "That zip is too large."},
+    "zip_unreadable": {
+        "es": "No pude leer ese zip — ¿es el export de Letterboxd, sin modificar?",
+        "en": "I couldn't read that zip — is it your unmodified Letterboxd export?",
+    },
+    "letterboxd_unavailable": {
+        "es": "No pude leer ese perfil de Letterboxd. Fijate que el usuario exista y que tenga actividad pública.",
+        "en": "I couldn't read that Letterboxd profile. Check that the user exists and has public activity.",
+    },
+    "site_feedback_limited": {
+        "es": "Límite de sugerencias alcanzado. Probá de nuevo mañana.",
+        "en": "You've hit the suggestion limit. Try again tomorrow.",
+    },
     # {n} — MIN_MANUAL_RATINGS
     "not_enough_ratings": {
         "es": "Puntuá al menos {n} títulos para armar tu perfil.",

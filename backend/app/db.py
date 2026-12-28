@@ -3,12 +3,20 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+try:
+    from psycopg2 import IntegrityError as _PgIntegrityError
+
+    IntegrityErrors: tuple[type[Exception], ...] = (sqlite3.IntegrityError, _PgIntegrityError)
+except ImportError:  # dev local sin psycopg2
+    IntegrityErrors = (sqlite3.IntegrityError,)
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "butaca.db"
 
@@ -84,6 +92,7 @@ CREATE TABLE IF NOT EXISTS rated_items (
     -- separados: sin esto, resolver una serie contra /movie/<id> devuelve una
     -- peli random (bug real 2026-08). Letterboxd/zip son solo pelis → 'movie'.
     kind TEXT NOT NULL DEFAULT 'movie',
+    year INTEGER,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -174,13 +183,18 @@ CREATE TABLE IF NOT EXISTS site_feedback (
 CREATE TABLE IF NOT EXISTS taste_profiles (
     user_id INTEGER PRIMARY KEY REFERENCES users(id),
     profile_json TEXT NOT NULL,
-    computed_at TEXT NOT NULL DEFAULT (datetime('now'))
+    computed_at TEXT NOT NULL DEFAULT (datetime('now')),
+    -- 1 = hay puntajes nuevos desde que se calculó (ver invalidate_taste_profile)
+    stale INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS watchlist_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id),
-    title TEXT NOT NULL
+    title TEXT NOT NULL,
+    -- 'import' (watchlist.csv, se reemplaza en cada zip) o 'butaca' (botón
+    -- "La quiero ver", no la toca ningún import)
+    source TEXT NOT NULL DEFAULT 'import'
 );
 
 CREATE TABLE IF NOT EXISTS title_embeddings (
@@ -277,6 +291,7 @@ CREATE TABLE IF NOT EXISTS rated_items (
     source TEXT NOT NULL DEFAULT 'import',
     tmdb_id INTEGER,
     kind TEXT NOT NULL DEFAULT 'movie',
+    year INTEGER,
     created_at TEXT NOT NULL DEFAULT ({_PG_NOW})
 );
 
@@ -349,13 +364,17 @@ CREATE TABLE IF NOT EXISTS site_feedback (
 CREATE TABLE IF NOT EXISTS taste_profiles (
     user_id INTEGER PRIMARY KEY REFERENCES users(id),
     profile_json TEXT NOT NULL,
-    computed_at TEXT NOT NULL DEFAULT ({_PG_NOW})
+    computed_at TEXT NOT NULL DEFAULT ({_PG_NOW}),
+    stale INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS watchlist_items (
     id SERIAL PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id),
-    title TEXT NOT NULL
+    title TEXT NOT NULL,
+    -- 'import' (watchlist.csv, se reemplaza en cada zip) o 'butaca' (botón
+    -- "La quiero ver", no la toca ningún import)
+    source TEXT NOT NULL DEFAULT 'import'
 );
 
 CREATE TABLE IF NOT EXISTS title_embeddings (
@@ -429,7 +448,11 @@ class _PostgresConnWrapper:
         return self._cursor
 
     def executemany(self, sql, seq_of_params):
-        self._cursor.executemany(qmark_to_pyformat(sql), seq_of_params)
+        # el executemany de psycopg2 hace una ida y vuelta POR FILA: un import de
+        # 2.000 películas eran 2.000 viajes a Neon. execute_batch las agrupa.
+        from psycopg2.extras import execute_batch
+
+        execute_batch(self._cursor, qmark_to_pyformat(sql), list(seq_of_params), page_size=500)
         return self._cursor
 
     def executescript(self, sql):
@@ -448,6 +471,22 @@ def _has_column(conn, table: str, column: str) -> bool:
         return row is not None
     columns = conn.execute(f"PRAGMA table_info({table})").fetchall()
     return any(row["name"] == column for row in columns)
+
+
+# Ninguna foreign key tenía índice: cada pantalla recorría la tabla entera de
+# todos los usuarios para leer las filas de uno.
+_INDEXES = (
+    ("rated_items", "user_id"),
+    ("recommendations_served", "user_id"),
+    ("recommendations_served", "session_id"),
+    ("recommendation_sessions", "user_id"),
+    ("feedback", "user_id"),
+    ("feedback", "recommendation_id"),
+    ("sessions", "user_id"),
+    ("watchlist_items", "user_id"),
+    ("swipe_asked_titles", "user_id"),
+    ("pairwise_preferences", "user_id"),
+)
 
 
 def _run_migrations(conn) -> None:
@@ -474,6 +513,17 @@ def _run_migrations(conn) -> None:
         # de forma confiable, y Letterboxd (la fuente de casi todo lo viejo) es
         # solo pelis. Lo importante es que las nuevas se guarden bien.
         conn.execute("ALTER TABLE rated_items ADD COLUMN kind TEXT NOT NULL DEFAULT 'movie'")
+    if not _has_column(conn, "rated_items", "year"):
+        conn.execute("ALTER TABLE rated_items ADD COLUMN year INTEGER")
+    if not _has_column(conn, "taste_profiles", "stale"):
+        # Las filas que ya existen arrancan vencidas: hasta el 2026-12-28 las
+        # series se resolvían contra /movie/<id>, así que los perfiles guardados
+        # pueden tener el director de una película cualquiera. Se recalculan
+        # solos la próxima vez que se usan.
+        conn.execute("ALTER TABLE taste_profiles ADD COLUMN stale INTEGER NOT NULL DEFAULT 0")
+        conn.execute("UPDATE taste_profiles SET stale = 1")
+    if not _has_column(conn, "watchlist_items", "source"):
+        conn.execute("ALTER TABLE watchlist_items ADD COLUMN source TEXT NOT NULL DEFAULT 'import'")
     if not _has_column(conn, "users", "email"):
         conn.execute("ALTER TABLE users ADD COLUMN email TEXT")
     if not _has_column(conn, "users", "email_verified"):
@@ -518,6 +568,9 @@ def _run_migrations(conn) -> None:
         # defecto -- off acá evita que cualquiera que lo sepa/adivine te lea
         # ratings y reseñas sin que lo hayas decidido.
         conn.execute("ALTER TABLE users ADD COLUMN allow_together INTEGER NOT NULL DEFAULT 0")
+    for table, columns in _INDEXES:
+        name = f"idx_{table}_{columns.replace(', ', '_')}"
+        conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}({columns})")
     if not _has_column(conn, "sessions", "expires_at"):
         # Las filas preexistentes quedan con expires_at=0 → expiradas. A la vez
         # se pasó a guardar el token hasheado, así que esas filas viejas (token
@@ -541,17 +594,32 @@ _PG_POOL = None  # psycopg2.pool.ThreadedConnectionPool, created lazily on first
 # ponytail: keyed by target (db path, or the Postgres URL) rather than a
 # bare bool — tests point BUTACA_DB_PATH at a fresh tmp file per test, so a
 # single global flag would skip schema creation for every db after the first.
-# Harmless if two threads race this at cold start: CREATE TABLE IF NOT EXISTS
-# is idempotent, worst case is redundant work once, not a correctness bug.
+# Con lock (_SCHEMA_LOCK): en Postgres dos threads corriendo esto a la vez en
+# el arranque chocan (UniqueViolation / DuplicateColumn), no es idempotente.
 _initialized_targets: set[str] = set()
+_SCHEMA_LOCK = threading.Lock()
+
+PG_POOL_SIZE = 10
+_PG_POOL_LOCK = threading.Lock()
+# ThreadedConnectionPool no espera cuando está lleno: tira PoolError, o sea un
+# 500. FastAPI atiende hasta 40 requests a la vez, así que con más de 10
+# consultas simultáneas fallaba la mayoría (medido: 111 de 300). El semáforo
+# hace que el request 11 espere su turno.
+_PG_SLOTS = threading.BoundedSemaphore(PG_POOL_SIZE)
 
 
 def _get_pg_pool():
     global _PG_POOL
-    if _PG_POOL is None:
-        from psycopg2.pool import ThreadedConnectionPool
+    with _PG_POOL_LOCK:
+        if _PG_POOL is None:
+            from psycopg2.pool import ThreadedConnectionPool
 
-        _PG_POOL = ThreadedConnectionPool(1, 10, _database_url())
+            pool = ThreadedConnectionPool(1, PG_POOL_SIZE, _database_url())
+            # el constructor abre `minconn` conexiones de una; subirlo DESPUÉS
+            # evita eso y logra lo que importa: putconn cierra toda conexión que
+            # pase de minconn, y con 1 casi cada consulta pagaba un TLS nuevo.
+            pool.minconn = PG_POOL_SIZE
+            _PG_POOL = pool
     return _PG_POOL
 
 
@@ -573,7 +641,8 @@ def _checkout_live_connection(pool):
     import psycopg2
 
     last_error = None
-    for _ in range(3):
+    # una más que el tamaño del pool: Neon puede haber cerrado TODAS las ociosas
+    for _ in range(PG_POOL_SIZE + 1):
         conn = pool.getconn()
         try:
             with conn.cursor() as probe:
@@ -589,10 +658,13 @@ def _ensure_schema_ready(conn) -> None:
     target = _database_url() or _db_path()
     if target in _initialized_targets:
         return
-    conn.executescript(SCHEMA_POSTGRES if _is_postgres() else SCHEMA_SQLITE)
-    _run_migrations(conn)
-    conn.commit()
-    _initialized_targets.add(target)
+    with _SCHEMA_LOCK:
+        if target in _initialized_targets:
+            return
+        conn.executescript(SCHEMA_POSTGRES if _is_postgres() else SCHEMA_SQLITE)
+        _run_migrations(conn)
+        conn.commit()
+        _initialized_targets.add(target)
 
 
 @contextmanager
@@ -605,41 +677,47 @@ def get_connection():
     # cost once per process. Postgres also reuses a pooled connection instead
     # of a fresh TCP+TLS handshake per request.
     if _is_postgres():
-        from psycopg2.extras import RealDictCursor
-
-        pool = _get_pg_pool()
-        pg_conn = _checkout_live_connection(pool)
-        pg_conn.cursor_factory = RealDictCursor
-        conn = _PostgresConnWrapper(pg_conn)
-        _ensure_schema_ready(conn)
-        try:
+        with _PG_SLOTS, _pg_connection() as conn:
             yield conn
-            pg_conn.commit()
-        except Exception:
-            # el rollback va best-effort: si lo que falló fue la conexión, este
-            # rollback tira InterfaceError y taparía el error de verdad, que es
-            # el que dice qué pasó (visto 2026-08-02).
-            try:
-                pg_conn.rollback()
-            except Exception:
-                logger.warning("Rollback fallido, la conexión ya estaba caída", exc_info=True)
-            raise
-        finally:
-            try:
-                conn._cursor.close()
-            except Exception:
-                pass
-            pool.putconn(pg_conn, close=pg_conn.closed != 0)
     else:
         conn = sqlite3.connect(_db_path())
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        _ensure_schema_ready(conn)
         try:
+            _ensure_schema_ready(conn)
             yield conn
             conn.commit()
         finally:
             conn.close()
+
+
+@contextmanager
+def _pg_connection():
+    from psycopg2.extras import RealDictCursor
+
+    pool = _get_pg_pool()
+    pg_conn = _checkout_live_connection(pool)
+    pg_conn.cursor_factory = RealDictCursor
+    conn = _PostgresConnWrapper(pg_conn)
+    try:
+        _ensure_schema_ready(conn)
+        yield conn
+        pg_conn.commit()
+    except Exception:
+        # el rollback va best-effort: si lo que falló fue la conexión, este
+        # rollback tira InterfaceError y taparía el error de verdad, que es
+        # el que dice qué pasó (visto 2026-08-02).
+        try:
+            pg_conn.rollback()
+        except Exception:
+            logger.warning("Rollback fallido, la conexión ya estaba caída", exc_info=True)
+        raise
+    finally:
+        try:
+            conn._cursor.close()
+        except Exception:
+            pass
+        pool.putconn(pg_conn, close=pg_conn.closed != 0)
 
 
 def create_user(
@@ -668,7 +746,13 @@ def get_user_by_google_sub(google_sub: str) -> sqlite3.Row | None:
 
 def get_user_by_email(email: str) -> sqlite3.Row | None:
     with get_connection() as conn:
-        return conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        # sin distinguir mayúsculas ("Ana@gmail.com" es la misma casilla que la
+        # que devuelve Google) y la verificada primero: cualquiera puede haber
+        # registrado antes una cuenta sin verificar con un mail ajeno
+        return conn.execute(
+            "SELECT * FROM users WHERE LOWER(email) = LOWER(?) ORDER BY email_verified DESC, id LIMIT 1",
+            (email,),
+        ).fetchone()
 
 
 def link_google_account(user_id: int, google_sub: str, email: str) -> None:
@@ -768,17 +852,27 @@ def get_login_attempt(username: str) -> sqlite3.Row | None:
         ).fetchone()
 
 
-def save_login_attempt(username: str, failed_attempts: int, locked_until: int) -> None:
+def record_failed_login(username: str) -> int:
+    """Suma un intento fallido y devuelve cuántos van. El +1 lo hace la base:
+    leer, sumar y escribir desde acá dejaba que 20 intentos en paralelo contaran
+    como uno solo, o sea que el bloqueo no existía para quien lo ataca."""
     with get_connection() as conn:
-        conn.execute(
+        return conn.execute(
             """
             INSERT INTO login_attempts (username, failed_attempts, locked_until)
-            VALUES (?, ?, ?)
+            VALUES (?, 1, 0)
             ON CONFLICT(username) DO UPDATE SET
-                failed_attempts = excluded.failed_attempts,
-                locked_until = excluded.locked_until
+                failed_attempts = login_attempts.failed_attempts + 1
+            RETURNING failed_attempts
             """,
-            (username, failed_attempts, locked_until),
+            (username,),
+        ).fetchone()["failed_attempts"]
+
+
+def lock_login(username: str, locked_until: int) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE login_attempts SET locked_until = ? WHERE username = ?", (locked_until, username)
         )
 
 
@@ -866,23 +960,61 @@ def delete_user_completely(user_id: int, username: str) -> None:
         conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
 
 
-def save_rated_items(
-    user_id: int,
-    items: list[tuple[str, float, str, str, str, int | None]]
-    | list[tuple[str, float, str, str, str, int | None, str]],
-) -> None:
+def _same_year(a: int | None, b: int | None) -> bool:
+    # las filas viejas y los puntajes hechos en Butaca no tienen año: valen por
+    # cualquiera, solo dos años conocidos y distintos separan una remake
+    return a is None or b is None or a == b
+
+
+def save_rated_items(user_id: int, items: list[tuple]) -> None:
+    """Cada item es (title, rating, review, watched_date, source, tmdb_id[, kind[, year]]).
+
+    Reemplaza la fila anterior del mismo título y fuente en vez de sumar otra:
+    el wizard re-manda la fuente en cada "Nuevos picks", así que 500 películas
+    eran 1.500 filas después de tres tandas. Lo que el import nuevo no trae
+    (reseña, fecha, id) se hereda de la fila que reemplaza: sin eso, puntuar algo
+    de nuevo sin escribir nada le borraba la reseña."""
     if not items:
         return
     with get_connection() as conn:
-        conn.executemany(
-            "INSERT INTO rated_items (user_id, title, rating, review, watched_date, source, tmdb_id, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                # ponytail: kind opcional (7mo elemento) para no romper los
-                # callers/tests que pasan 6-tuplas — default 'movie' donde no se sabe
-                (user_id, *item[:6], item[6] if len(item) > 6 else "movie")
-                for item in items
-            ],
-        )
+        previous: dict[tuple[str, str, str], list[dict]] = {}
+        for row in conn.execute(
+            "SELECT id, title, rating, review, watched_date, source, tmdb_id, kind, year"
+            " FROM rated_items WHERE user_id = ? ORDER BY created_at DESC, id DESC",
+            (user_id,),
+        ).fetchall():
+            key = (row["title"].strip().lower(), row["kind"], row["source"])
+            previous.setdefault(key, []).append(dict(row))
+
+        inserts, obsolete = [], []
+        for item in items:
+            title, rating, review, watched_date, source, tmdb_id = item[:6]
+            kind = item[6] if len(item) > 6 else "movie"
+            year = item[7] if len(item) > 7 else None
+            rows = previous.get((title.strip().lower(), kind, source), [])
+            same = [row for row in rows if _same_year(row["year"], year)]
+            if same:
+                review = review or next((row["review"] for row in same if row["review"]), "")
+                watched_date = watched_date or same[0]["watched_date"]
+                tmdb_id = tmdb_id if tmdb_id is not None else same[0]["tmdb_id"]
+                year = year if year is not None else same[0]["year"]
+                latest = same[0]
+                if (rating, review, watched_date, tmdb_id, year) == tuple(
+                    latest[name] for name in ("rating", "review", "watched_date", "tmdb_id", "year")
+                ):
+                    obsolete += [row["id"] for row in same[1:]]
+                    continue
+                obsolete += [row["id"] for row in same]
+            inserts.append((user_id, title, rating, review, watched_date, source, tmdb_id, kind, year))
+
+        if obsolete:
+            conn.executemany("DELETE FROM rated_items WHERE id = ?", [(row_id,) for row_id in obsolete])
+        if inserts:
+            conn.executemany(
+                "INSERT INTO rated_items (user_id, title, rating, review, watched_date, source, tmdb_id, kind, year)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                inserts,
+            )
 
 
 def get_swipe_asked_titles(user_id: int) -> set[str]:
@@ -949,7 +1081,7 @@ def get_watched_items(user_id: int) -> list[dict]:
     with get_connection() as conn:
         rows = conn.execute(
             """
-            SELECT title, rating, review, watched_date, source, tmdb_id, kind, created_at
+            SELECT title, rating, review, watched_date, source, tmdb_id, kind, year, created_at
             FROM rated_items
             WHERE user_id = ?
             ORDER BY created_at DESC, id DESC
@@ -960,39 +1092,52 @@ def get_watched_items(user_id: int) -> list[dict]:
     # Un rating preciso de Letterboxd es la fuente de verdad aunque haya un
     # click de Butaca posterior. Entre filas de la misma fuente gana la más
     # reciente porque la query ya viene DESC.
-    items_by_title: dict[str, dict] = {}
+    # La identidad es título + formato + año, no solo el título: Fargo la serie
+    # y Fargo la película son dos cosas, igual que las dos Suspiria.
+    items_by_key: dict[tuple[str, str], list[dict]] = {}
     for row in rows:
-        normalized_title = row["title"].strip().lower()
-        current = items_by_title.get(normalized_title)
         item = dict(row)
-        if current is None or RATING_SOURCE_PRIORITY.get(
-            item["source"], 0
-        ) > RATING_SOURCE_PRIORITY.get(current["source"], 0):
-            items_by_title[normalized_title] = item
-    return list(items_by_title.values())
+        group = items_by_key.setdefault((item["title"].strip().lower(), item["kind"]), [])
+        index = next(
+            (i for i, current in enumerate(group) if _same_year(current["year"], item["year"])), None
+        )
+        if index is None:
+            group.append(item)
+            continue
+        current = group[index]
+        if RATING_SOURCE_PRIORITY.get(item["source"], 0) > RATING_SOURCE_PRIORITY.get(
+            current["source"], 0
+        ):
+            group[index] = item
+    return [item for group in items_by_key.values() for item in group]
 
 
 def get_preferred_rated_item(
-    user_id: int, title: str, tmdb_id: int | None = None
+    user_id: int, title: str, tmdb_id: int | None = None, kind: str = "movie"
 ) -> dict | None:
-    items = get_watched_items(user_id)
     normalized_title = title.strip().casefold()
-    matches = (
-        item
-        for item in items
-        if (tmdb_id is not None and item.get("tmdb_id") == tmdb_id)
-        or item["title"].strip().casefold() == normalized_title
-    )
+
+    def _matches(item: dict) -> bool:
+        if item["kind"] != kind:
+            # los ids de película y de serie son espacios separados
+            return False
+        if tmdb_id is not None and item.get("tmdb_id") is not None:
+            return item["tmdb_id"] == tmdb_id
+        return item["title"].strip().casefold() == normalized_title
+
     return max(
-        matches,
+        filter(_matches, get_watched_items(user_id)),
         key=lambda item: RATING_SOURCE_PRIORITY.get(item["source"], 0),
         default=None,
     )
 
 
 def invalidate_taste_profile(user_id: int) -> None:
+    """Lo marca para recalcular, no lo borra: el veredicto y el chat no lo
+    recalculan (son ~200 requests a TMDb), así que borrarlo los dejaba sin
+    directores ni géneros justo después de puntuar algo."""
     with get_connection() as conn:
-        conn.execute("DELETE FROM taste_profiles WHERE user_id = ?", (user_id,))
+        conn.execute("UPDATE taste_profiles SET stale = 1 WHERE user_id = ?", (user_id,))
 
 
 def get_profile_summary(user_id: int) -> dict:
@@ -1104,10 +1249,20 @@ def get_recently_recommended_titles(user_id: int, limit: int = 100) -> list[str]
     with get_connection() as conn:
         rows = conn.execute(
             "SELECT title FROM recommendations_served WHERE user_id = ? "
-            "ORDER BY created_at DESC LIMIT ?",
+            "ORDER BY created_at DESC, id DESC LIMIT ?",
             (user_id, limit),
         ).fetchall()
     return [row["title"] for row in rows]
+
+
+def count_recommended(user_id: int) -> int:
+    """Cuántos picks se le sirvieron en total. No sirve el largo de
+    get_recently_recommended_titles: está topeado en 100, y con eso "Nuevos
+    picks" dejaba de avanzar por el catálogo después de ~17 tandas."""
+    with get_connection() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM recommendations_served WHERE user_id = ?", (user_id,)
+        ).fetchone()["n"]
 
 
 def get_last_session_titles(user_id: int) -> list[str]:
@@ -1220,6 +1375,7 @@ def get_session_recommendations(session_id: int, user_id: int) -> list[dict]:
             "backdrop_path": row["backdrop_path"],
             "overview": row["overview"],
             "vote_average": row["vote_average"],
+            "refined": bool(row["refined"]),
         }
         for row in rows
     ]
@@ -1373,9 +1529,10 @@ def save_taste_profile(user_id: int, profile: dict) -> None:
     with get_connection() as conn:
         conn.execute(
             """
-            INSERT INTO taste_profiles (user_id, profile_json, computed_at)
-            VALUES (?, ?, ?)
+            INSERT INTO taste_profiles (user_id, profile_json, computed_at, stale)
+            VALUES (?, ?, ?, 0)
             ON CONFLICT(user_id) DO UPDATE SET
+                stale = 0,
                 profile_json = excluded.profile_json,
                 computed_at = excluded.computed_at
             """,
@@ -1383,12 +1540,14 @@ def save_taste_profile(user_id: int, profile: dict) -> None:
         )
 
 
-def get_taste_profile(user_id: int) -> dict | None:
+def get_taste_profile(user_id: int, allow_stale: bool = True) -> dict | None:
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT profile_json FROM taste_profiles WHERE user_id = ?", (user_id,)
+            "SELECT profile_json, stale FROM taste_profiles WHERE user_id = ?", (user_id,)
         ).fetchone()
-    return json.loads(row["profile_json"]) if row is not None else None
+    if row is None or (row["stale"] and not allow_stale):
+        return None
+    return json.loads(row["profile_json"])
 
 
 def get_title_embeddings(keys: list[tuple[int, str]], model: str) -> dict[tuple[int, str], list[float]]:
@@ -1564,9 +1723,17 @@ def get_vibe_clusters(level: int | None = None, min_size: int = 0) -> list[dict]
 
 def save_watchlist_items(user_id: int, titles: list[str]) -> None:
     # replace-all: a freshly imported watchlist IS the current state, so wipe
-    # the old rows and reinsert rather than trying to diff.
+    # the old rows and reinsert rather than trying to diff. Solo las importadas:
+    # lo marcado con "La quiero ver" en Butaca no está en el zip y se perdía.
     with get_connection() as conn:
-        conn.execute("DELETE FROM watchlist_items WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM watchlist_items WHERE user_id = ? AND source = 'import'", (user_id,))
+        kept = {
+            row["title"].strip().lower()
+            for row in conn.execute(
+                "SELECT title FROM watchlist_items WHERE user_id = ?", (user_id,)
+            ).fetchall()
+        }
+        titles = [title for title in titles if title.strip().lower() not in kept]
         if titles:
             conn.executemany(
                 "INSERT INTO watchlist_items (user_id, title) VALUES (?, ?)",
@@ -1615,7 +1782,7 @@ def add_watchlist_item(user_id: int, title: str) -> None:
         ).fetchone()
         if existing is None:
             conn.execute(
-                "INSERT INTO watchlist_items (user_id, title) VALUES (?, ?)",
+                "INSERT INTO watchlist_items (user_id, title, source) VALUES (?, ?, 'butaca')",
                 (user_id, title),
             )
 

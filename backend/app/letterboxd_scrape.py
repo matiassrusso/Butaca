@@ -20,8 +20,10 @@ import logging
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from urllib.error import HTTPError, URLError
+from http.client import HTTPException
+from urllib.error import HTTPError
 
+from .csv_ingest import parse_year
 from .models import RatedItem
 
 logger = logging.getLogger(__name__)
@@ -53,7 +55,7 @@ def _fetch_feed(username: str) -> str:
             raise ScrapeError(f"No encontré un usuario de Letterboxd llamado «{username}».") from exc
         logger.warning("Letterboxd RSS devolvió %s para %s", exc.code, username)
         raise ScrapeError(f"Letterboxd devolvió un error ({exc.code}).") from exc
-    except URLError as exc:
+    except (OSError, HTTPException) as exc:  # URLError y timeouts de lectura
         raise ScrapeError(f"No pude conectarme a Letterboxd: {exc}") from exc
 
 
@@ -95,6 +97,7 @@ def _parse_feed(xml_text: str) -> list[dict]:
                 "watched_date": _text(item, "watchedDate"),
                 "liked": _text(item, "memberLike") == "Yes",
                 "tmdb_id": tmdb_id,
+                "year": parse_year(_text(item, "filmYear")),
             }
         )
     return entries
@@ -136,10 +139,11 @@ def fetch_letterboxd_diary(username: str) -> tuple[list[RatedItem], set[str]]:
 
         watched_only.pop(key, None)
         ratings_by_title[key] = RatedItem(
-            title=entry["title"],
+            title=entry["title"][:300],
             rating=rating,
             review="",
-            watched_date=entry["watched_date"],
+            watched_date=(entry["watched_date"] or "")[:20],
+            year=entry["year"],
             tmdb_id=entry["tmdb_id"],
             source=source,
         )

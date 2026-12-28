@@ -806,3 +806,27 @@ def test_delete_account_wipes_user_and_all_their_rows() -> None:
                 f"SELECT COUNT(*) AS n FROM {table} WHERE user_id = ?", (user_id,)
             ).fetchone()["n"]
             assert n == 0, f"orphan rows left in {table}"
+
+
+def test_parallel_wrong_passwords_all_count() -> None:
+    """Leer, sumar y escribir dejaba que 20 intentos a la vez contaran como uno."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from backend.app import db
+
+    with db.get_connection():
+        pass
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        counts = list(pool.map(lambda _n: db.record_failed_login("atacado"), range(20)))
+
+    assert sorted(counts) == list(range(1, 21))
+
+
+def test_google_email_lookup_ignores_case_and_prefers_the_verified_account() -> None:
+    from backend.app import db
+
+    db.create_user("okupa", "h", "s", "ana@gmail.com")
+    owner = db.create_user("ana", "h", "s", "Ana@Gmail.com")
+    db.mark_email_verified(owner)
+
+    assert db.get_user_by_email("ana@gmail.com")["id"] == owner

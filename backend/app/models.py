@@ -25,6 +25,10 @@ class RatedItem(BaseModel):
     # 'movie' | 'series'. Necesario para resolver el título contra el endpoint
     # correcto de TMDb (los ids de movie y TV son espacios separados).
     kind: str = "movie"
+    # Año de estreno cuando la fuente lo trae (Letterboxd siempre). Sin esto una
+    # remake y su original eran el mismo título, y buscarla en TMDb devolvía la
+    # que estuviera más de moda.
+    year: int | None = None
 
 
 class RecommendRequest(BaseModel):
@@ -35,7 +39,7 @@ class RecommendRequest(BaseModel):
 class ManualRating(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     rating: float = Field(ge=0.5, le=5, multiple_of=0.5)
-    kind: str = "movie"
+    kind: Literal["movie", "series"] = "movie"
 
 
 class ManualRecommendRequest(BaseModel):
@@ -217,8 +221,9 @@ class EmailVerificationConfirmRequest(BaseModel):
 
 class DeleteAccountRequest(BaseModel):
     # password re-confirmation: the session token alone shouldn't be enough to
-    # wipe an account
-    password: str = Field(min_length=1, max_length=200)
+    # wipe an account. Vacía solo para quien nunca tuvo una (ver delete_account)
+    password: str = Field(default="", max_length=200)
+    google_access_token: str = Field(default="", max_length=4000)
 
 
 class PasswordResetRequest(BaseModel):
@@ -253,9 +258,10 @@ class RateTitleRequest(BaseModel):
     # recommendations_served (pedido de Matías, 2026-07-31)
     title: str = Field(min_length=1, max_length=300)
     rating: float = Field(ge=0.5, le=5, multiple_of=0.5)
-    tmdb_id: int | None = None
+    # tope del INTEGER de Postgres: pasarse era un 500
+    tmdb_id: int | None = Field(default=None, ge=1, le=2**31 - 1)
     review: str = Field(default="", max_length=5000)
-    kind: str = "movie"
+    kind: Literal["movie", "series"] = "movie"
 
 
 class WatchlistAddRequest(BaseModel):

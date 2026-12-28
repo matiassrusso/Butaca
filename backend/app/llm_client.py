@@ -855,16 +855,16 @@ def _predictable_recs(
     # distintas (reportado por Matías, 2026-07-31 — caso "The Odyssey"). A
     # esos se les pone directo un why honesto con el rating real, sin
     # pasar por el LLM.
-    by_title: dict[str, list[RatedItem]] = {}
+    by_title: dict[tuple[str, str], list[RatedItem]] = {}
     for item in ratings:
-        by_title.setdefault(_title_key(item.title), []).append(item)
+        by_title.setdefault((_title_key(item.title), item.kind), []).append(item)
     seen: dict[tuple, RatedItem] = {}
     predictable = []
     for rec in heuristic.recommendations:
         # mismo título con ids distintos es una remake, no la que ya vio
         match = next(
             (
-                item for item in by_title.get(_title_key(rec.title), [])
+                item for item in by_title.get((_title_key(rec.title), rec.kind), [])
                 if item.tmdb_id is None or rec.tmdb_id is None or item.tmdb_id == rec.tmdb_id
             ),
             None,

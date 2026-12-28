@@ -1,4 +1,6 @@
 import pytest
+from urllib.error import URLError
+
 
 from backend.app import letterboxd_scrape as ls
 
@@ -45,6 +47,7 @@ def test_parse_feed_extracts_rating_and_watched_date() -> None:
             "watched_date": "2024-09-28",
             "liked": False,
             "tmdb_id": None,
+            "year": None,
         }
     ]
 
@@ -150,7 +153,7 @@ def test_fetch_feed_sets_user_agent(monkeypatch) -> None:
 
     def fake_urlopen(request, timeout=None):
         captured["headers"] = request.headers
-        raise ls.URLError("stop here")
+        raise URLError("stop here")
 
     monkeypatch.setattr(ls.urllib.request, "urlopen", fake_urlopen)
 

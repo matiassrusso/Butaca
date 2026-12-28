@@ -3,7 +3,8 @@ import os
 import urllib.request
 from html import escape
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from http.client import HTTPException
+from urllib.error import HTTPError
 
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 RESEND_URL = "https://api.resend.com/emails"
@@ -108,7 +109,7 @@ def _send_request(body: bytes, api_key: str) -> None:
         # no en el status — sin esto el log queda en "HTTP Error 403: Forbidden".
         detail = exc.read().decode("utf-8", errors="replace")[:500]
         raise MailError(f"Resend rechazó el mail ({exc.code}): {detail}") from exc
-    except URLError as exc:
+    except (OSError, HTTPException) as exc:  # URLError y timeouts de lectura
         raise MailError(f"No pude mandar el mail vía Resend: {exc}") from exc
 
 

@@ -13,7 +13,7 @@ import time
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 
 import numpy as np
 

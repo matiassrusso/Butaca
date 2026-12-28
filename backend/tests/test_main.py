@@ -4100,3 +4100,214 @@ def test_together_falls_back_to_letterboxd_when_no_butaca_account_matches(monkey
     response = _post_together(headers, friend_username="no_es_cuenta_de_butaca")
 
     assert response.status_code == 200
+
+
+# ─── Auditoría 2026-12-28 ────────────────────────────────────────────────────
+
+
+def test_zip_import_does_not_block_the_event_loop() -> None:
+    """_finish_recommend bloquea varios segundos: adentro de un async def el
+    servidor entero (health incluido) quedaba congelado mientras tanto."""
+    import inspect
+
+    from backend.app import main
+
+    assert not inspect.iscoroutinefunction(main.recommend_titles_from_zip)
+
+
+def test_unhandled_error_keeps_cors_headers(monkeypatch) -> None:
+    def boom():
+        raise RuntimeError("explotó")
+
+    monkeypatch.setattr("backend.app.main.db.get_vibe_clusters", lambda **_kw: boom())
+
+    response = client.get("/recommend/options", headers={"Origin": "https://butaca.xyz"})
+
+    assert response.status_code == 500
+    assert response.headers["access-control-allow-origin"] == "https://butaca.xyz"
+
+
+def test_oversized_body_is_rejected_before_reading_it() -> None:
+    response = client.post(
+        "/recommend/zip", content=b"x", headers={"Content-Length": str(60 * 1024 * 1024)}
+    )
+
+    assert response.status_code == 413
+
+
+def test_series_are_resolved_as_series(monkeypatch) -> None:
+    """El id 1399 es Game of Thrones en /tv y otra cosa en /movie."""
+    from backend.app import main, taste_profile
+    from backend.app.models import RatedItem
+
+    asked: list[tuple[int, str]] = []
+
+    def fake_fetch(tmdb_id, kind="movie"):
+        asked.append((tmdb_id, kind))
+        return {"tmdb_id": tmdb_id, "kind": kind, "tags": ["epic"], "genres": [], "year": 2011}
+
+    monkeypatch.setenv("TMDB_API_KEY", "fake")
+    monkeypatch.setattr("backend.app.tmdb_client.fetch_title_by_id", fake_fetch)
+
+    main._enrich_loved_ratings_with_genre_tags(
+        [RatedItem(title="Game of Thrones", rating=5, tmdb_id=1399, kind="series")]
+    )
+    taste_profile.match_titles(
+        [{"title": "Game of Thrones", "rating": 5, "tmdb_id": 1399, "kind": "series"}]
+    )
+
+    assert asked == [(1399, "series"), (1399, "series")]
+
+
+def test_the_release_year_reaches_the_tmdb_search(monkeypatch) -> None:
+    from backend.app import taste_profile
+
+    asked: list[tuple] = []
+
+    def fake_search(title, year=None):
+        asked.append((title, year))
+        return None
+
+    monkeypatch.setattr("backend.app.tmdb_client.search_title", fake_search)
+
+    taste_profile.resolve_title("Suspiria", year=1977)
+
+    # con el año primero, y sin él solo si TMDb no la encuentra
+    assert asked == [("Suspiria", 1977), ("Suspiria", None)]
+
+
+def test_reimporting_replaces_rows_and_keeps_the_review() -> None:
+    headers = _auth_headers("reimporta")
+    user_id = db.get_user_by_username("reimporta")["id"]
+    db.save_rated_items(user_id, [("Heat", 4.5, "perfecta", "2024-01-01", "import", 949, "movie", 1995)])
+    for _ in range(3):
+        db.save_rated_items(user_id, [("Heat", 5.0, "", "", "import", None, "movie", 1995)])
+
+    with db.get_connection() as conn:
+        rows = conn.execute("SELECT * FROM rated_items WHERE user_id = ?", (user_id,)).fetchall()
+    assert len(rows) == 1
+    item = client.get("/history/watched", headers=headers).json()["items"][0]
+    assert (item["rating"], item["review"], item["watched_date"]) == (5.0, "perfecta", "2024-01-01")
+
+
+def test_a_series_is_not_the_movie_with_the_same_name() -> None:
+    headers = _auth_headers("fargo")
+    user_id = db.get_user_by_username("fargo")["id"]
+    db.save_rated_items(user_id, [("Fargo", 4.0, "", "", "import", None, "movie", 1996)])
+
+    response = client.post(
+        "/profile/rate", headers=headers,
+        json={"title": "Fargo", "rating": 5, "tmdb_id": 60622, "kind": "series"},
+    )
+
+    assert response.json()["status"] == "saved"
+    assert {(i["kind"], i["rating"]) for i in db.get_watched_items(user_id)} == {
+        ("movie", 4.0), ("series", 5.0),
+    }
+
+
+def test_rating_something_keeps_the_profile_for_the_next_verdict() -> None:
+    headers = _auth_headers("perfilvivo")
+    user_id = db.get_user_by_username("perfilvivo")["id"]
+    db.save_taste_profile(user_id, {"top_directors": [{"name": "Mann", "count": 3}]})
+
+    client.post("/profile/rate", headers=headers, json={"title": "Heat", "rating": 5})
+
+    assert db.get_taste_profile(user_id)["top_directors"][0]["name"] == "Mann"
+    assert db.get_taste_profile(user_id, allow_stale=False) is None
+
+
+def test_reimporting_the_watchlist_keeps_what_was_added_in_butaca() -> None:
+    _auth_headers("quierover")
+    user_id = db.get_user_by_username("quierover")["id"]
+    db.save_watchlist_items(user_id, ["Vieja"])
+    db.add_watchlist_item(user_id, "Perfect Days")
+
+    db.save_watchlist_items(user_id, ["Nueva", "perfect days"])
+
+    assert sorted(db.get_watchlist_items(user_id)) == ["Nueva", "Perfect Days"]
+
+
+def test_new_picks_keep_advancing_after_a_hundred() -> None:
+    _auth_headers("cienpicks")
+    user_id = db.get_user_by_username("cienpicks")["id"]
+    session_id = db.create_recommendation_session(user_id, "", "")
+    pick = {"title": "X", "year": 2000, "kind": "movie", "why": "", "match_score": 80, "tags": []}
+    db.save_recommendations(session_id, user_id, "", [{**pick, "title": f"X{n}"} for n in range(130)])
+
+    assert db.count_recommended(user_id) == 130
+
+
+def test_swipe_both_mixes_movies_and_series(monkeypatch) -> None:
+    def fake_popular(kind, page):
+        base = 0 if kind == "movie" else 10_000
+        return [
+            {"title": f"{kind} {base + page * 100 + n}", "year": 2020, "kind": kind, "tmdb_id": base + page * 100 + n}
+            for n in range(20)
+        ]
+
+    monkeypatch.setenv("TMDB_API_KEY", "fake")
+    monkeypatch.setattr("backend.app.main.tmdb_client.fetch_popular_titles", fake_popular)
+    headers = _auth_headers("swipemix")
+
+    batches = [
+        client.get("/titles/swipe-batch?kind=both", headers=headers).json()["titles"] for _ in range(4)
+    ]
+
+    for batch in batches:
+        assert {item["kind"] for item in batch} == {"movie", "series"}
+    movies = [item["title"] for batch in batches for item in batch if item["kind"] == "movie"]
+    # las 40 de las páginas 1 y 2, sin repetir ni saltear ninguna
+    assert len(set(movies)) == 40
+    assert set(movies) == {f"movie {page * 100 + n}" for page in (1, 2) for n in range(20)}
+
+
+def test_llm_budget_per_user_degrades_to_the_engine_text(monkeypatch) -> None:
+    from backend.app import main
+
+    monkeypatch.setattr(main, "LLM_DAILY_LIMIT", 2)
+
+    assert [main._llm_allowed(1), main._llm_allowed(1), main._llm_allowed(1)] == [True, True, False]
+    assert main._llm_allowed(2)
+
+
+def test_guest_can_delete_the_account_without_a_password() -> None:
+    token = client.post("/auth/guest").json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    assert client.request("DELETE", "/auth/account", headers=headers, json={}).status_code == 204
+    assert client.get("/auth/me", headers=headers).status_code == 401
+
+
+def test_a_registered_user_still_needs_the_password_to_delete_the_account() -> None:
+    headers = _auth_headers("noborrar")
+
+    assert client.request("DELETE", "/auth/account", headers=headers, json={}).status_code == 401
+
+
+def test_friend_without_permission_falls_back_to_the_public_diary(monkeypatch) -> None:
+    from backend.app.models import RatedItem
+
+    _auth_headers("mismonombre")
+    headers = _auth_headers("elquepide")
+    user_id = db.get_user_by_username("elquepide")["id"]
+    db.save_rated_items(user_id, [("Heat", 5.0, "", "", "star", None)])
+    monkeypatch.setattr(
+        "backend.app.main.letterboxd_scrape.fetch_letterboxd_diary",
+        lambda name: ([RatedItem(title="Collateral", rating=5)], set()),
+    )
+
+    response = client.post(
+        "/recommend/together", headers=headers, data={"friend_username": "mismonombre"}
+    )
+
+    assert response.status_code == 200
+
+
+def test_usernames_that_only_look_different_are_rejected() -> None:
+    for username in ("   ", "victima ", "vic\u200btima"):
+        response = client.post(
+            "/auth/register",
+            json={"username": username, "password": "supersecreta", "email": "a@b.com"},
+        )
+        assert response.status_code == 422

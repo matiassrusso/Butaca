@@ -24,17 +24,40 @@ TOP_PEOPLE = 8
 MATCH_WORKERS = 10
 
 
+def resolve_title(
+    title: str, kind: str = "movie", tmdb_id: int | None = None, year: int | None = None
+) -> dict | None:
+    """El título de TMDb que corresponde a algo que el usuario puntuó.
+
+    Único lugar donde se resuelve: cuando cada llamador lo hacía por su cuenta,
+    dos de los tres pedían /movie/<id> también para las series, y como los ids
+    de película y de serie son espacios separados el perfil terminaba con el
+    director y los géneros de una película cualquiera."""
+    if tmdb_id is not None:
+        match = tmdb_client.fetch_title_by_id(tmdb_id, kind)
+        if match:
+            return match
+    if kind == "series":
+        # search_title busca película primero: una serie sin id matchearía una
+        # peli con nombre parecido
+        return next(
+            (item for item in tmdb_client.search_any_titles(title) if item.get("kind") == "series"),
+            None,
+        )
+    if year is not None:
+        # el año separa una remake del original. Letterboxd y TMDb no siempre
+        # coinciden (festival contra estreno), así que si no aparece se busca sin él
+        match = tmdb_client.search_title(title, year)
+        if match:
+            return match
+    return tmdb_client.search_title(title)
+
+
 def _match_title(item: dict) -> tuple[dict, dict | None]:
     try:
-        # el tmdb_id ya resuelto (RSS de username, ver RatedItem.tmdb_id)
-        # evita una búsqueda por texto — más rápido y sin riesgo de
-        # matchear un remake homónimo
-        tmdb_id = item.get("tmdb_id")
-        if tmdb_id is not None:
-            match = tmdb_client.fetch_title_by_id(tmdb_id, "movie")
-            if match:
-                return item, match
-        return item, tmdb_client.search_title(item["title"])
+        return item, resolve_title(
+            item["title"], item.get("kind") or "movie", item.get("tmdb_id"), item.get("year")
+        )
     except tmdb_client.TmdbError:
         return item, None
 

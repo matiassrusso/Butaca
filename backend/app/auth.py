@@ -4,9 +4,9 @@ import secrets
 import sqlite3
 import time
 
-from fastapi import Header, HTTPException
+from fastapi import Depends, Header, HTTPException
 
-from . import db
+from . import db, errors
 
 PBKDF2_ITERATIONS = 260_000
 RESET_TOKEN_TTL_SECONDS = 60 * 60
@@ -49,20 +49,33 @@ def now_ts() -> int:
     return int(time.time())
 
 
+# Contra qué comparar cuando el usuario no existe: sin esto el login respondía
+# en 7ms para un usuario inexistente y en 60ms para uno real, o sea que el tiempo
+# decía cuáles existen.
+_DUMMY_SALT = "00" * 16
+
+
+def burn_password_check(password: str) -> None:
+    verify_password(password, "", _DUMMY_SALT)
+
+
 def login_lock_seconds(failed_attempts: int) -> int:
     if failed_attempts < 3:
         return 0
     return min(30 * (2 ** (failed_attempts - 3)), 15 * 60)
 
 
-def get_current_user(authorization: str | None = Header(default=None)) -> sqlite3.Row:
+def get_current_user(
+    authorization: str | None = Header(default=None),
+    lang: str = Depends(errors.request_lang),
+) -> sqlite3.Row:
     if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Falta autenticación.")
+        raise HTTPException(status_code=401, detail=errors.msg("auth_missing", lang))
 
     token = authorization.removeprefix("Bearer ").strip()
     user = db.get_user_by_token(token)
     if user is None:
-        raise HTTPException(status_code=401, detail="Sesión inválida o expirada.")
+        raise HTTPException(status_code=401, detail=errors.msg("session_expired", lang))
 
     return user
 

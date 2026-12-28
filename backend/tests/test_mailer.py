@@ -1,3 +1,4 @@
+from urllib.error import URLError
 import json
 
 import pytest
@@ -46,7 +47,7 @@ def test_send_request_sets_user_agent(monkeypatch) -> None:
 
     def fake_urlopen(request, timeout=None):
         captured["headers"] = request.headers
-        raise mailer.URLError("stop here")
+        raise URLError("stop here")
 
     monkeypatch.setattr(mailer.urllib.request, "urlopen", fake_urlopen)
 
@@ -73,7 +74,7 @@ def test_send_request_surfaces_http_error_body(monkeypatch) -> None:
 
 def test_send_request_wraps_network_errors(monkeypatch) -> None:
     def raise_url_error(*args, **kwargs):
-        raise mailer.URLError("boom")
+        raise URLError("boom")
 
     monkeypatch.setattr(mailer.urllib.request, "urlopen", raise_url_error)
 
