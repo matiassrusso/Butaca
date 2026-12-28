@@ -99,3 +99,25 @@ def fast_pbkdf2(monkeypatch):
     from backend.app import auth
 
     monkeypatch.setattr(auth, "PBKDF2_ITERATIONS", 1_000)
+
+
+@pytest.fixture(autouse=True)
+def no_real_network(monkeypatch):
+    # varios tests ponen TMDB_API_KEY="fake-key" sin mockear todas las llamadas,
+    # y salían a api.themoviedb.org de verdad (un solo test hacía 82 requests;
+    # el 401 lo tragaba un except). Falla igual que sin red; el test que
+    # necesite una respuesta pisa urlopen con su propio mock.
+    import urllib.request
+    from urllib.error import URLError
+
+    def blocked(*args, **kwargs):
+        raise URLError("red bloqueada en tests")
+
+    monkeypatch.setattr(urllib.request, "urlopen", blocked)
+
+
+@pytest.fixture(autouse=True)
+def reset_embedding_cooldown(monkeypatch):
+    from backend.app import embeddings
+
+    monkeypatch.setattr(embeddings, "_skip_until", 0.0)

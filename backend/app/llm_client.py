@@ -7,8 +7,8 @@ import time
 import unicodedata
 import urllib.request
 from collections import Counter, OrderedDict
+from http.client import HTTPException
 from pathlib import Path
-from urllib.error import URLError
 
 from .models import RatedItem, Recommendation, RecommendResponse
 from .recommender import (
@@ -28,11 +28,14 @@ CHAT_COMPLETIONS_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 # por modelo, sin dormir: un 429/timeout pasa al siguiente en el acto.
 #
 # Groq va PRIMERO. En el free tier cada modelo es un bucket de cuota
-# INDEPENDIENTE (medido en headers: 8K TPM / 1K RPD / 30 RPM / 200K TPD por
-# modelo), así que la lista es a la vez fallback de disponibilidad y de cuota.
-# Un refine son ~3K tokens → ~2 por minuto y ~65 por día POR modelo, ~190/día
-# entre los tres; el uso real hoy es 30-50/día. Orden por calidad de español
-# medida con el prompt real (scratchpad/llm-strategy.md, 3 corridas c/u):
+# INDEPENDIENTE, así que la lista es a la vez fallback de disponibilidad y de
+# cuota. Medido en headers el 2026-12-28: 8K TPM / 100 RPD por modelo (eran
+# 1.000 RPD en septiembre; Groq lo bajó el 2026-12-14). O sea ~300 llamadas por
+# día para TODO el sitio, y la cuota es por organización, no por key: otra key
+# de la misma cuenta gasta del mismo cupo. Por eso los caches de abajo duran un
+# día y la extracción de título del chat no toca el modelo bueno
+# (EXTRACTION_MODELS). Orden por calidad de español medida con el prompt real
+# (2026-09-09, revalidado 2026-12-28):
 #   - qwen3.8-27b: 2-3s, el mejor rioplatense por lejos, 0 títulos inventados.
 #     Límite extra no documentado: 1.000 tokens de SALIDA por minuto → un
 #     refine por minuto; el segundo da 429 (0,1s) y cae al siguiente.
@@ -45,6 +48,9 @@ CHAT_COMPLETIONS_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
 GROQ_MODEL = GROQ_MODELS[0]
+# Sacar un título de un mensaje es mecánico: va al bucket del modelo chico para
+# no gastarle requests del día al que escribe los "why".
+EXTRACTION_MODELS = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
 # Historial, para no repetir diagnósticos:
 #   - 2026-08-11: cadena NVIDIA lightning-30b → ultra-550b → llama-3.1-8b, con
 #     Groq llama-3.3-70b de último recurso. Groq daba 403 "desde Render".
@@ -57,23 +63,37 @@ GROQ_MODEL = GROQ_MODELS[0]
 #     18-20s (Spanglish incluido) — inservible para un request sincrónico.
 #     NVIDIA queda fuera de la cadena sync; la key sigue haciendo falta para
 #     embeddings (vibes_clustering).
+#   - 2026-12-28: medidos los 10 modelos de chat útiles del catálogo NIM con el
+#     prompt real. Solo tres responden: nemotron-3.5-super-vl-120b (5/5 en
+#     8,7-13,8s, buen rioplatense), qwen4-35b (14-21s, un timeout de 5) y
+#     lightning-30b (9-15s). kimi-k3.1, glm-5.3, minimax-m3.1, inkling-2 y
+#     step-5 no contestan en 40s; ultra-550b y gemma-3 dan 404 para esta cuenta.
+#     super-vl entra como ÚLTIMA red: solo corre si Groq falló entero (cupo del
+#     día agotado), donde 10s con un "why" de verdad le ganan a la plantilla.
+#     reasoning_effort "medium" en gpt-oss: 2x más lento sin mejora visible en
+#     el 120b y JSON inválido 3/3 en el 20b. Queda en "low".
 # La familia Nemotron 3.x acepta chat_template_kwargs.enable_thinking=false
 # (parámetro real de la API, no un truco de prompt) — _call_nvidia lo manda
 # por prefijo de nombre, así que si algún día NVIDIA vuelve a la cadena basta
 # con listar el modelo acá. No revalidar sin medir con el prompt real y una
 # lista de candidatos (medir "JSON válido" no alcanza: nano-30b respondía en
 # <1s con picks=0 siempre).
-MODEL = "nvidia/nemotron-3-super-120b-a12b"
-NVIDIA_MODELS: list[str] = []
+MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+NVIDIA_MODELS: list[str] = [MODEL]
 # Groq responde en 1-3s (medido); 6s deja 2x de margen. Con tres modelos en
 # la cadena, el peor caso teórico (los tres colgados en vez de 429) son 18s;
 # en la práctica Groq falla rápido, no colgado.
 REQUEST_TIMEOUT = 6
+NVIDIA_REQUEST_TIMEOUT = 20  # medido 8,7-13,8s; ver historial arriba
 
 # Same OrderedDict TTL+LRU idiom as tmdb_client's _DISCOVER_CACHE — avoids
 # repeating the call (and burning free-tier quota) when picks are
 # regenerated with the same mood/candidates.
-REFINE_CACHE_TTL_SECONDS = 15 * 60
+# Un día y no 15 minutos: la clave ya incluye el perfil entero, los candidatos y
+# el idioma, así que cualquier cambio de gusto la invalida sola. Con 15 minutos,
+# cada visita a la home re-gastaba una de las ~300 llamadas diarias en opinar
+# sobre las mismas 5 películas semanales con el mismo perfil.
+REFINE_CACHE_TTL_SECONDS = 24 * 60 * 60
 REFINE_CACHE_MAX_ENTRIES = 64
 
 _REFINE_CACHE: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
@@ -386,7 +406,7 @@ def normalize_lang(lang: str) -> str:
 def _profile_block(ratings: list[RatedItem]) -> str:
     return (
         f"Perfil de gusto detectado: {_build_taste_digest(ratings)}\n\n"
-        f"Reseñas completas del usuario (hasta 40):\n{_ratings_lines(ratings)}"
+        f"Reseñas completas del usuario (hasta {RATINGS_IN_PROMPT}):\n{_ratings_lines(ratings)}"
     )
 
 
@@ -515,10 +535,14 @@ def _call_nvidia(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+        timeout = NVIDIA_REQUEST_TIMEOUT if url == CHAT_COMPLETIONS_URL else REQUEST_TIMEOUT
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read())
-    except (URLError, TimeoutError, json.JSONDecodeError) as exc:
-        raise LlmError(f"No pude consultar NVIDIA ({model}): {exc}") from exc
+    except (OSError, HTTPException, ValueError) as exc:
+        # OSError cubre URLError, timeouts y conexiones cortadas a mitad de la
+        # lectura (ConnectionResetError no es URLError); HTTPException, los
+        # IncompleteRead. Cualquiera que se escape saltea el resto de la cadena.
+        raise LlmError(f"No pude consultar el LLM ({model}): {exc}") from exc
 
     try:
         text = payload["choices"][0]["message"]["content"]
@@ -534,17 +558,26 @@ def _call_nvidia(
             raise TypeError("picks no es una lista de objetos")
         return result
     except (KeyError, IndexError, TypeError, AttributeError, json.JSONDecodeError) as exc:
-        raise LlmError(f"Respuesta de NVIDIA ({model}) con formato inesperado: {exc}") from exc
+        raise LlmError(f"Respuesta del LLM ({model}) con formato inesperado: {exc}") from exc
 
 
-def _call_nvidia_with_fallback(prompt: str, api_key: str) -> dict:
+def _call_nvidia_with_fallback(
+    prompt: str, api_key: str, groq_models: list[str] | None = None
+) -> dict:
     """Recorre la cadena una vez por modelo: GROQ_MODELS con GROQ_API_KEY y
     después NVIDIA_MODELS con `api_key`. Sin reintentos por modelo — un
     429/timeout pasa al siguiente en el acto (en Groq cada modelo es un bucket
-    de cuota aparte, ver el comentario de GROQ_MODELS)."""
+    de cuota aparte, ver el comentario de GROQ_MODELS). Con `groq_models` corre
+    solo esos, sin la red de NVIDIA: es para tareas auxiliares que no justifican
+    10s de espera si Groq no está."""
     groq_key = os.environ.get("GROQ_API_KEY")
-    attempts = [(model, groq_key, GROQ_CHAT_COMPLETIONS_URL) for model in GROQ_MODELS if groq_key]
-    attempts += [(model, api_key, CHAT_COMPLETIONS_URL) for model in NVIDIA_MODELS if api_key]
+    attempts = [
+        (model, groq_key, GROQ_CHAT_COMPLETIONS_URL)
+        for model in (groq_models or GROQ_MODELS)
+        if groq_key
+    ]
+    if groq_models is None:
+        attempts += [(model, api_key, CHAT_COMPLETIONS_URL) for model in NVIDIA_MODELS if api_key]
     if not attempts:
         raise LlmError("Ningún proveedor LLM configurado (GROQ_API_KEY / NVIDIA_API_KEY).")
 
@@ -611,8 +644,14 @@ def _store_cached_refine(cache_key: tuple[str, tuple], result: dict) -> None:
         _REFINE_CACHE.popitem(last=False)
 
 
-_TRAILING_YEAR_RE = re.compile(r"[\s,]*[\(\[]?\b(19|20)\d{2}\b[\)\]]?\s*$")
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+# Solo un año entre paréntesis o después de una coma. Un año suelto al final es
+# parte del nombre: borrarlo igualaba "Blade Runner 2049" con "Blade Runner" y
+# dejaba "1917" y "2012" con la clave vacía, así que la card decía "Ya la viste"
+# de algo que la persona nunca vio.
+_TRAILING_YEAR_RE = re.compile(r"(?:\s*[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]|\s*,\s*(?:19|20)\d{2})\s*$")
+# \W y no [^a-z0-9]: con el rango ASCII todo título en coreano o japonés quedaba
+# con la clave vacía y matcheaba con cualquier otro.
+_NON_ALNUM_RE = re.compile(r"[\W_]+")
 
 
 def _title_key(title: str) -> str:
@@ -735,13 +774,13 @@ def refine_recommendations(
 
     if unmatched:
         logger.warning(
-            "NVIDIA devolvió %d título(s) fuera de la lista de candidatos: %s",
+            "El LLM devolvió %d título(s) fuera de la lista de candidatos: %s",
             len(unmatched),
             unmatched[:6],
         )
 
     if not reordered:
-        raise LlmError("NVIDIA no devolvió picks válidos de la lista de candidatos.")
+        raise LlmError("El LLM no devolvió picks válidos de la lista de candidatos.")
 
     if len(heuristic.recommendations) >= 6:
         for rec in heuristic.recommendations:
@@ -807,7 +846,7 @@ def _verdict_cache_key(
 
 def _predictable_recs(
     ratings: list[RatedItem], heuristic: RecommendResponse
-) -> tuple[dict[str, RatedItem], list]:
+) -> tuple[dict[tuple, RatedItem], list]:
     # /weekly no excluye del catálogo lo que el usuario ya puntuó (el set de
     # 5 es fijo para todos) — así que un candidato puede ser algo que ya
     # vio. Pedirle al LLM que lo "prediga" igual lo confundía: el prompt le
@@ -816,11 +855,25 @@ def _predictable_recs(
     # distintas (reportado por Matías, 2026-07-31 — caso "The Odyssey"). A
     # esos se les pone directo un why honesto con el rating real, sin
     # pasar por el LLM.
-    seen_by_key = {_title_key(item.title): item for item in ratings}
-    predictable = [
-        rec for rec in heuristic.recommendations if _title_key(rec.title) not in seen_by_key
-    ]
-    return seen_by_key, predictable
+    by_title: dict[str, list[RatedItem]] = {}
+    for item in ratings:
+        by_title.setdefault(_title_key(item.title), []).append(item)
+    seen: dict[tuple, RatedItem] = {}
+    predictable = []
+    for rec in heuristic.recommendations:
+        # mismo título con ids distintos es una remake, no la que ya vio
+        match = next(
+            (
+                item for item in by_title.get(_title_key(rec.title), [])
+                if item.tmdb_id is None or rec.tmdb_id is None or item.tmdb_id == rec.tmdb_id
+            ),
+            None,
+        )
+        if match is not None:
+            seen[_candidate_identity(rec)] = match
+        else:
+            predictable.append(rec)
+    return seen, predictable
 
 
 def _apply_verdict_result(
@@ -830,12 +883,12 @@ def _apply_verdict_result(
     lang: str = "es",
 ) -> RecommendResponse:
     lang = normalize_lang(lang)
-    seen_by_key, _ = _predictable_recs(ratings, heuristic)
+    seen_by_identity, _ = _predictable_recs(ratings, heuristic)
     by_identity = {_candidate_identity(rec): rec for rec in heuristic.recommendations}
     by_title: dict[str, list[Recommendation]] = {}
     for rec in heuristic.recommendations:
         by_title.setdefault(_title_key(rec.title), []).append(rec)
-    updates_by_key: dict[str, dict] = {}
+    updates_by_identity: dict[tuple, dict] = {}
     for pick in (result or {}).get("picks", []):
         kind = pick.get("kind")
         tmdb_id = pick.get("tmdb_id")
@@ -846,23 +899,22 @@ def _apply_verdict_result(
             rec = matches[0] if len(matches) == 1 else None
         if rec is None:
             continue
-        key = _title_key(rec.title)
         why = capitalize_sentence(str(pick.get("why", "")).strip())
         if why:
-            updates_by_key[key] = {
+            updates_by_identity[_candidate_identity(rec)] = {
                 "why": why,
                 "match_score": _pick_match_score(pick, rec.match_score),
             }
 
     recommendations = []
     for rec in heuristic.recommendations:
-        key = _title_key(rec.title)
-        seen_item = seen_by_key.get(key)
+        key = _candidate_identity(rec)
+        seen_item = seen_by_identity.get(key)
         if seen_item:
             prefix = _ALREADY_SEEN_PREFIX_BY_LANG[lang]
             updates = {"why": f"{prefix} — {_rating_label(seen_item.rating, lang)}."}
         else:
-            updates = updates_by_key.get(key)
+            updates = updates_by_identity.get(key)
             updates = {**updates, "refined": True} if updates else {}
         recommendations.append(rec.model_copy(update=updates))
     return RecommendResponse(taste_summary=heuristic.taste_summary, recommendations=recommendations)
@@ -1127,7 +1179,7 @@ def extract_chat_title(messages: list[tuple[str, str]]) -> dict | None:
         f"{context}"
     )
     try:
-        result = _call_nvidia_with_fallback(prompt, api_key)
+        result = _call_nvidia_with_fallback(prompt, api_key, groq_models=EXTRACTION_MODELS)
     except LlmError:
         return None
     title = str(result.get("title") or "").strip()

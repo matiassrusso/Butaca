@@ -166,3 +166,30 @@ def test_affinity_caps_how_many_new_titles_one_request_embeds(monkeypatch) -> No
 
     assert sum(len(texts) for texts in calls) == 3
     assert len(affinity) == 3
+
+
+def test_a_dead_model_falls_back_to_the_vectors_already_paid_for(monkeypatch) -> None:
+    """NVIDIA dio de baja el modelo de embeddings el 2026-11-23 y la afinidad
+    quedó apagada en producción sin que nadie lo viera. Con el modelo actual
+    caído se usan los vectores viejos de la base, y no se reintenta en cada
+    /recommend."""
+    calls = []
+
+    def gone(texts, retry=True, timeout=30):
+        calls.append(texts)
+        raise vibes_clustering.VibeError("HTTP Error 410: Gone")
+
+    monkeypatch.setattr(vibes_clustering, "_embed_batch", gone)
+    db.save_title_embeddings(
+        [(1, "movie", [1.0, 0.0]), (10, "movie", [1.0, 0.1]), (11, "movie", [0.0, 1.0])],
+        embeddings.LEGACY_MODEL,
+    )
+    candidates = [_item(10, "Cerca"), _item(11, "Lejos"), _item(12, "Sin vector")]
+
+    first = embeddings.affinity_by_key([_item(1, "Amada")], candidates)
+    second = embeddings.affinity_by_key([_item(1, "Amada")], candidates)
+
+    assert first[(10, "movie")] > first[(11, "movie")]
+    assert (12, "movie") not in first
+    assert second == first
+    assert len(calls) == 1

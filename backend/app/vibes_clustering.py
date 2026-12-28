@@ -35,7 +35,14 @@ logger = logging.getLogger(__name__)
 # mejor el cine coreano. Lo que decidió el cambio fue poder recomputar cuando
 # se quiera, no una mejora de clustering.
 EMBEDDING_URL = "https://integrate.api.nvidia.com/v1/embeddings"
-EMBEDDING_MODEL = "nvidia/nemotron-3-embed-1b"
+# NVIDIA dio de baja nemotron-3-embed-1b el 2026-11-23 (410 Gone) y su
+# reemplazo directo es este. El 2026-12-28 respondía "400 DEGRADED function
+# cannot be invoked": está en el catálogo pero sin instancias. Mientras siga
+# así, /recommend usa los vectores del modelo viejo ya guardados en la base
+# (ver embeddings.LEGACY_MODEL) y el recompute de movimientos falla sin tocar lo
+# que ya está publicado.
+EMBEDDING_MODEL = "nvidia/nemotron-3.5-embed-1b"
+LEGACY_EMBEDDING_MODEL = "nvidia/nemotron-3-embed-1b"
 EMBED_BATCH_SIZE = 100
 EMBED_RETRY_ATTEMPTS = 2
 EMBED_RETRY_FALLBACK_SECONDS = 60.0
@@ -182,7 +189,12 @@ def _embed_batch(texts: list[str], retry: bool = True, timeout: float = 30) -> l
     request = urllib.request.Request(
         EMBEDDING_URL,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            # nunca el default de urllib: ver llm_client._call_nvidia
+            "User-Agent": "butaca/1.0 (+https://butaca.xyz)",
+        },
         method="POST",
     )
     attempts = EMBED_RETRY_ATTEMPTS if retry else 1
@@ -205,7 +217,7 @@ def _embed_batch(texts: list[str], retry: bool = True, timeout: float = 30) -> l
             delay = _retry_delay_seconds(exc)
             logger.info("Embedding rate limit reached, waiting %.0fs before retrying the batch", delay)
             time.sleep(delay)
-        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (OSError, json.JSONDecodeError) as exc:
             raise VibeError(f"No pude generar embeddings con NVIDIA: {exc}") from exc
     # ordenar por "index": la API no garantiza que los embeddings vuelvan en
     # el orden en que se mandaron, y acá cada vector tiene que corresponder al

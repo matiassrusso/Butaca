@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from urllib.error import URLError
 
 import pytest
 
@@ -192,7 +193,7 @@ def test_refine_ignores_titles_outside_the_candidate_list(monkeypatch) -> None:
 
 def test_call_nvidia_wraps_network_errors(monkeypatch) -> None:
     def raise_url_error(*args, **kwargs):
-        raise llm_client.URLError("boom")
+        raise URLError("boom")
 
     monkeypatch.setattr(llm_client.urllib.request, "urlopen", raise_url_error)
 
@@ -1119,3 +1120,66 @@ def test_chat_reply_rejects_an_empty_answer(monkeypatch) -> None:
 
     with pytest.raises(llm_client.LlmError):
         llm_client.chat_reply(CHAT_RATINGS, None, [("user", "hola")])
+
+
+def _verdict_input(titles: list[tuple[str, int | None]]) -> RecommendResponse:
+    return RecommendResponse(
+        taste_summary="",
+        recommendations=[
+            Recommendation(
+                title=title, year=2017, kind="movie", why="motor", match_score=80, tags=[], tmdb_id=tmdb_id
+            )
+            for title, tmdb_id in titles
+        ],
+    )
+
+
+def test_a_year_that_is_part_of_the_title_is_not_the_movie_you_already_saw() -> None:
+    """Bug real (auditoría 2026-12-28): borrar el año final igualaba "Blade
+    Runner 2049" con "Blade Runner", y dejaba "1917", "2012" y todo título en
+    coreano o japonés con la clave vacía: decían "Ya la viste" sin haberla visto."""
+    ratings = [RatedItem(title="Blade Runner", rating=5), RatedItem(title="기생충", rating=5)]
+    titles = [("Blade Runner 2049", 1), ("1917", 2), ("2012", 3), ("아가씨", 4)]
+
+    seen, predictable = llm_client._predictable_recs(ratings, _verdict_input(titles))
+
+    assert seen == {}
+    assert [rec.title for rec in predictable] == [title for title, _ in titles]
+
+
+def test_a_remake_with_another_tmdb_id_is_not_the_movie_you_already_saw() -> None:
+    ratings = [RatedItem(title="Dune", rating=2, tmdb_id=841)]
+
+    seen, predictable = llm_client._predictable_recs(
+        ratings, _verdict_input([("Dune", 438631), ("dune", 841)])
+    )
+
+    assert [rec.tmdb_id for rec in predictable] == [438631]
+    assert list(seen) == [("movie", 841)]
+
+
+def test_title_extraction_never_touches_the_model_that_writes(monkeypatch) -> None:
+    """Son 100 requests por día por modelo: el chat gastaba dos del bueno por turno."""
+    monkeypatch.setenv("GROQ_API_KEY", "fake")
+    monkeypatch.setenv("NVIDIA_API_KEY", "fake")
+    used: list[str] = []
+
+    def fail(prompt, api_key, model, url=None):
+        used.append(model)
+        raise llm_client.LlmError("caído")
+
+    monkeypatch.setattr(llm_client, "_call_nvidia", fail)
+
+    assert llm_client.extract_chat_title([("user", "¿quién dirigió Heat?")]) is None
+    assert used == llm_client.EXTRACTION_MODELS
+    assert llm_client.GROQ_MODEL not in used
+
+
+def test_a_connection_reset_mid_read_falls_to_the_next_model(monkeypatch) -> None:
+    def reset(*args, **kwargs):
+        raise ConnectionResetError("cortada")
+
+    monkeypatch.setattr(llm_client.urllib.request, "urlopen", reset)
+
+    with pytest.raises(llm_client.LlmError):
+        llm_client._call_nvidia("prompt", "fake-key")

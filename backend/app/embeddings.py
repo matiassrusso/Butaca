@@ -9,6 +9,7 @@ actor y década.
 from __future__ import annotations
 
 import logging
+import time
 
 import numpy as np
 
@@ -21,6 +22,15 @@ logger = logging.getLogger(__name__)
 # título — impagable adentro de un /recommend). Dos plantillas distintas dan
 # vectores que no son comparables entre sí, así que no pueden compartir cache.
 MODEL = f"{vibes_clustering.EMBEDDING_MODEL}:lite"
+# Vectores ya pagados del modelo que NVIDIA dio de baja. Solo lectura: si el
+# modelo actual no responde, la afinidad se calcula con lo que haya acá en vez
+# de apagarse entera.
+LEGACY_MODEL = f"{vibes_clustering.LEGACY_EMBEDDING_MODEL}:lite"
+
+# Tras un fallo no se vuelve a intentar por un rato: un modelo caído costaba una
+# ida y vuelta perdida (y un stack trace) en CADA /recommend.
+FAILURE_COOLDOWN_SECONDS = 10 * 60
+_skip_until = 0.0
 
 # Topes de textos NUEVOS por request. Medido contra la API real de NVIDIA:
 # 20 textos 1,2s / 60 textos 1,5s / 120 textos 2,1s — o sea que el costo es casi
@@ -74,8 +84,14 @@ def _key(item: dict) -> tuple[int | None, str]:
     return (item.get("tmdb_id"), item.get("kind", "movie"))
 
 
-def _vectors_for(items: list[dict], max_new: int) -> dict[tuple[int, str], list[float]]:
-    """Lee de la DB lo que ya está y embebe lo que falta, hasta `max_new`."""
+def _vectors_for(
+    items: list[dict], max_new: int, model: str
+) -> dict[tuple[int, str], list[float]]:
+    """Lee de la DB lo que ya está y embebe lo que falta, hasta `max_new`.
+
+    Si el proveedor falla devuelve lo que salió de la DB: es un bonus, y la
+    mitad de los vectores vale más que ninguno."""
+    global _skip_until
     wanted: dict[tuple[int, str], dict] = {}
     for item in items:
         key = _key(item)
@@ -85,7 +101,9 @@ def _vectors_for(items: list[dict], max_new: int) -> dict[tuple[int, str], list[
             wanted[key] = item
     if not wanted:
         return {}
-    vectors = db.get_title_embeddings(list(wanted), MODEL)
+    vectors = db.get_title_embeddings(list(wanted), model)
+    if model != MODEL or time.monotonic() < _skip_until:
+        return vectors
     missing = [item for key, item in wanted.items() if key not in vectors][:max_new]
     for start in range(0, len(missing), vibes_clustering.EMBED_BATCH_SIZE):
         batch = missing[start:start + vibes_clustering.EMBED_BATCH_SIZE]
@@ -94,9 +112,14 @@ def _vectors_for(items: list[dict], max_new: int) -> dict[tuple[int, str], list[
         # (hasta EMBED_RETRY_FALLBACK_SECONDS, ver vibes_clustering._embed_batch)
         # bloqueaba el request entero por un bonus best-effort — mejor perder
         # el bonus para esta tanda que tumbar la latencia de todo /recommend.
-        generated = vibes_clustering._embed_batch(
-            [_lite_text(item) for item in batch], retry=False, timeout=LIVE_EMBED_TIMEOUT_SECONDS
-        )
+        try:
+            generated = vibes_clustering._embed_batch(
+                [_lite_text(item) for item in batch], retry=False, timeout=LIVE_EMBED_TIMEOUT_SECONDS
+            )
+        except vibes_clustering.VibeError as exc:
+            _skip_until = time.monotonic() + FAILURE_COOLDOWN_SECONDS
+            logger.warning("Embeddings no disponibles, sigo con los guardados: %s", exc)
+            break
         db.save_title_embeddings(
             [(_key(item)[0], _key(item)[1], vector) for item, vector in zip(batch, generated)],
             MODEL,
@@ -122,11 +145,14 @@ def affinity_by_key(loved: list[dict], candidates: list[dict]) -> dict[tuple[int
     """
     if not loved or not candidates:
         return {}
-    loved_vectors = _vectors_for(loved[:MAX_LOVED], MAX_LOVED)
-    if not loved_vectors:
-        return {}
-    candidate_vectors = _vectors_for(candidates, MAX_NEW_CANDIDATES)
-    if not candidate_vectors:
+    for model in (MODEL, LEGACY_MODEL):
+        # los dos lados siempre del MISMO modelo: vectores de modelos distintos
+        # viven en espacios distintos y su similitud no significa nada
+        loved_vectors = _vectors_for(loved[:MAX_LOVED], MAX_LOVED, model)
+        candidate_vectors = _vectors_for(candidates, MAX_NEW_CANDIDATES, model) if loved_vectors else {}
+        if candidate_vectors:
+            break
+    else:
         return {}
     # normalizar ANTES de promediar: si no, un vector con norma más grande pesa
     # más en el centroide solo por ser más largo, que no es una preferencia
