@@ -77,7 +77,6 @@ Decisión tuya:
 - Los movimientos ("Cine mudo romántico") siguen en español en la versión en inglés.
 - El motor lee solo palabras en inglés de las reseñas; las escritas en español no
   suman al puntaje (el LLM sí las lee).
-- El slot de "exploración" le da a casi todos la misma película en la primera tanda.
 - `POST /recommend` es código muerto y sin login.
 - Carrera en el tope diario de `/recommend`; usuarios invitados y tokens vencidos
   no se purgan; historial sin paginar.
@@ -96,3 +95,14 @@ Decisión tuya:
   en `/recommend`, la home y el buscador a quien hubiera amado una serie guardada
   sin id de TMDb. Los logs de Render no muestran ningún caso real. Se escapó porque
   el test mockeaba la función y no la respuesta de TMDb.
+- **El lugar de "exploración", arreglado (2026-12-29).** El sexto pick estaba reservado
+  para lo mejor del top histórico de TMDb, igual para todos: El Padrino II a un fan de
+  Superbad. Escondiendo un tercio de lo amado en 9 perfiles, tres tandas de 6: acertó 0
+  de 81 veces y usó 13 títulos para 27 lugares. Ahora sale de lo que TMDb recomienda a
+  partir de un título amado, buscando géneros que los otros cinco no tienen: 68 → 74 de
+  192 aciertos y ningún título repetido. (Los 73 de arriba miraban el ranking puro, sin
+  pasar por ese lugar.)
+- **Explicaciones en contra, arregladas (2026-12-29).** `/recommend` usaba la consigna de
+  la home ("¿le va a gustar o no?") y mostraba "76%" al lado de "no creo que te cierre".
+  15 de 48 textos salían así; con la consigna nueva, 0 de 96. La home y el buscador
+  siguen pudiendo decir que no.

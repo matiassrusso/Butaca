@@ -483,6 +483,31 @@ def test_both_prompts_share_the_same_voice_in_english() -> None:
     assert llm_client.WRITING_RULES not in verdict_prompt
 
 
+def test_recommend_batch_is_explained_and_the_rest_is_judged() -> None:
+    # /recommend mostraba "76%" al lado de "no creo que te cierre": usaba la
+    # consigna de la home, que pregunta si le va a gustar o no (2026-12-29)
+    ratings = [RatedItem(title="Old Movie", rating=5, review="dark")]
+
+    for lang, pick, verdict in (
+        ("es", llm_client.PICK_RULE, llm_client.VERDICT_RULE),
+        ("en", llm_client.PICK_RULE_EN, llm_client.VERDICT_RULE_EN),
+    ):
+        batch = llm_client._build_verdict_prompt(ratings, HEURISTIC, lang, for_you=True)
+        home = llm_client._build_verdict_prompt(ratings, HEURISTIC, lang)
+        picker = llm_client._build_prompt(ratings, "", HEURISTIC, lang)
+
+        assert pick in batch and pick in picker and pick not in home
+        assert verdict in home and verdict not in batch and verdict not in picker
+        # el número que se muestra es el del motor: pedirlo era gastar cuota
+        assert "match_score" not in batch and "match_score" in home
+
+
+def test_verdict_cache_separates_batch_from_home() -> None:
+    assert llm_client._verdict_cache_key(1, [], HEURISTIC, "es", True) != (
+        llm_client._verdict_cache_key(1, [], HEURISTIC, "es")
+    )
+
+
 def test_verdict_cache_is_keyed_by_language() -> None:
     # sin el idioma en la clave, el primer usuario que pide /weekly en español
     # deja cacheado ese resultado y el siguiente que lo pide en inglés recibe

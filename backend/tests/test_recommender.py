@@ -513,18 +513,54 @@ def test_recommend_without_profile_ignores_director_actor_decade_fields() -> Non
     assert response.recommendations[0].match_score == 50
 
 
-def test_recommend_reserves_one_exploration_slot_even_when_outscored_by_profile_picks() -> None:
-    catalog = [
-        {"title": f"Profile {i}", "year": 2020, "kind": "movie", "tags": ["action"], "_source": "profile"}
-        for i in range(5)
-    ] + [{"title": "Exploration Pick", "year": 2020, "kind": "movie", "tags": [], "_source": "exploration"}]
+def _variety_pool(*extra: dict) -> list[dict]:
+    base = {"year": 2020, "kind": "movie", "tags": ["action"], "genres": ["Action"]}
+    return [{**base, "title": f"Action {i}"} for i in range(8)] + [
+        {**base, "_because": "Old", **item} for item in extra
+    ]
+
+
+def test_last_slot_goes_to_something_different_with_a_reason() -> None:
+    # antes era para el top histórico de TMDb, igual para todos: 0 aciertos en
+    # 81 lugares, y el LLM escribía "no creo que te cierre" (2026-12-29)
+    catalog = _variety_pool(
+        {"title": "More Action"},
+        {"title": "Different", "genres": ["Comedy", "Romance"]},
+    ) + [
+        {"title": "Generic Classic", "year": 1994, "kind": "movie", "tags": ["action"],
+         "genres": ["Drama"], "_source": "exploration"}
+    ]
     ratings = [RatedItem(title="Old", rating=5, review="action packed")]
 
-    response = recommend(ratings=ratings, mood="", catalog=catalog, min_score=0)
+    picks = recommend(ratings=ratings, mood="", catalog=catalog).recommendations
 
-    titles = {item.title for item in response.recommendations}
-    assert "Exploration Pick" in titles
-    assert len(response.recommendations) == 6
+    titles = [item.title for item in picks]
+    assert len(titles) == 6
+    assert "Different" in titles
+    assert "Generic Classic" not in titles
+    assert "More Action" not in titles
+
+
+def test_last_slot_never_reaches_below_the_match_floor() -> None:
+    catalog = _variety_pool({"title": "Different", "genres": ["Comedy"], "tags": ["quiet"]})
+    ratings = [RatedItem(title="Old", rating=5, review="action packed")]
+
+    picks = recommend(ratings=ratings, mood="", catalog=catalog).recommendations
+
+    assert len(picks) == 6
+    assert "Different" not in {item.title for item in picks}
+
+
+def test_last_slot_falls_back_to_the_next_best_without_a_loved_title_behind() -> None:
+    # series y catálogo mock no traen "_because": top-N común
+    catalog = [
+        {"title": f"Movie {i}", "year": 2020, "kind": "movie", "tags": ["action"]} for i in range(8)
+    ]
+    ratings = [RatedItem(title="Old", rating=5, review="action packed")]
+
+    picks = recommend(ratings=ratings, mood="", catalog=catalog).recommendations
+
+    assert [item.title for item in picks] == [f"Movie {i}" for i in range(6)]
 
 
 def test_recommend_penalizes_tags_rejected_twice() -> None:
@@ -550,19 +586,6 @@ def test_recommend_ignores_tag_rejected_only_once() -> None:
 
     by_title = {item.title: item for item in response.recommendations}
     assert by_title["Dark Pick"].match_score == by_title["Light Pick"].match_score == 50
-
-
-def test_recommend_untagged_catalog_items_default_to_profile_source() -> None:
-    # items without an explicit "_source" (mock catalog, plain fetch_candidates)
-    # must not accidentally get treated as reserved "exploration" slots
-    catalog = [
-        {"title": f"Movie {i}", "year": 2020, "kind": "movie", "tags": ["action"]} for i in range(5)
-    ]
-    ratings = [RatedItem(title="Old", rating=5, review="action packed")]
-
-    response = recommend(ratings=ratings, mood="", catalog=catalog)
-
-    assert len(response.recommendations) == 5
 
 
 def test_series_only_pool_is_not_penalised_below_the_match_floor() -> None:

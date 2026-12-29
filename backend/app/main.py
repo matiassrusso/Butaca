@@ -1881,7 +1881,7 @@ def _finish_recommend(
             # /together): así los mocks existentes de refine_recommendations en
             # los tests, con firma de 4 parámetros, no se rompen.
             response = (
-                llm_client.predict_fit(user["id"], ratings, response, lang)
+                llm_client.predict_fit(user["id"], ratings, response, lang, for_you=True)
                 if filled_with_old
                 else (
                     llm_client.refine_recommendations(ratings, mood, response, lang, audience_note)
@@ -2734,7 +2734,7 @@ def refine_session(
 
     try:
         refined = llm_client.predict_fit(
-            user["id"], _rebuild_ratings(user["id"]), heuristic, lang
+            user["id"], _rebuild_ratings(user["id"]), heuristic, lang, for_you=True
         )
     except llm_client.LlmError as exc:
         logger.warning("Session refine failed, returning heuristic: %s", exc)

@@ -15,7 +15,7 @@ If a session is drifting without moving hacia calidad de recomendación o clarid
 1. Definición corta del alcance (ver `docs/product-mvp.md`)
 2. Implementación en `backend` (FastAPI + SQLite) y/o `frontend` (React + Vite + Tailwind)
 3. Si hay varios agentes en paralelo: coordinación por `TASKS.md` (worktrees separados, marcar In Progress → Done, nunca mergear a `main` solo)
-4. Tests de backend en verde antes de cerrar (573 tests a la fecha; correrlos desde un worktree fuera de OneDrive, ver Estado actual)
+4. Tests de backend en verde antes de cerrar (576 tests a la fecha; correrlos desde un worktree fuera de OneDrive, ver Estado actual)
 5. Deployeado: frontend [butaca.xyz](https://butaca.xyz/) (Vercel), backend [api.butaca.xyz](https://api.butaca.xyz) (Render, free tier — cold start en la primera request)
 
 ## Key People
@@ -45,9 +45,11 @@ Solo yo (Matías), con posible coordinación multi-agente (Claude, Codex) docume
 
 <!-- SESSION_STATE:START -->
 ## Estado actual
-_Última actualización: 2026-12-28_
+_Última actualización: 2026-12-29_
 
-**Qué se hizo:** auditoría completa (backend, motor, frontend, LLM), con todo lo arreglado en `main` y verificado en producción. Detalle, números y pendientes en `03 Iteration Logs/(C) 2026-12-28 auditoria-completa.md`. Lo principal: el zip de Letterboxd importaba solo lo reseñado; el login con Google no andaba para nadie; un 5xx borraba la sesión; las series se resolvían como películas; lo que no gustó contaba como gusto; los embeddings llevaban un mes apagados. El motor arma el pool con lo que cada persona amó: 38 → 73 de 192 títulos escondidos aparecen en las primeras tres tandas. 573 tests.
+**Qué se hizo:** auditoría completa (backend, motor, frontend, LLM), con todo lo arreglado en `main` y verificado en producción. Detalle, números y pendientes en `03 Iteration Logs/(C) 2026-12-28 auditoria-completa.md`. Lo principal: el zip de Letterboxd importaba solo lo reseñado; el login con Google no andaba para nadie; un 5xx borraba la sesión; las series se resolvían como películas; lo que no gustó contaba como gusto; los embeddings llevaban un mes apagados. El motor arma el pool con lo que cada persona amó: 38 → 73 de 192 títulos escondidos aparecen en las primeras tres tandas. 576 tests.
+
+**2026-12-29:** el sexto pick dejó de ser un clásico genérico igual para todos y las explicaciones de `/recommend` ya no van en contra del pick (números en la misma nota). El **rediseño chico quedó guardado sin implementar**: maqueta y decisiones pendientes en `03 Iteration Logs/(C) 2026-12-29 rediseno-guardado.md`.
 
 **Dónde retomar:** que Matías re-suba su zip y pruebe el login con Google. Después, la decisión sobre cuentas con el mismo mail y la lista de "no arreglado" de la nota.
 

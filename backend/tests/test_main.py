@@ -857,7 +857,8 @@ def test_recommend_zip_filled_with_old_still_respects_match_floor(monkeypatch) -
     )
     headers = _auth_headers("floorfilledold")
 
-    def fake_predict(user_id, ratings, heuristic, lang="es"):
+    def fake_predict(user_id, ratings, heuristic, lang="es", for_you=False):
+        assert for_you  # es una recomendación: se explica, no se juzga
         picks = [
             rec.model_copy(update={"match_score": 35 if i == 0 else rec.match_score})
             for i, rec in enumerate(heuristic.recommendations)
@@ -1707,7 +1708,8 @@ def test_refine_session_applies_llm_and_persists(monkeypatch) -> None:
     # devuelve solo los que el LLM eligió — los demás se quedaban con el why
     # heurístico persistido para siempre (bug reportado por Matías en
     # "Current picks" de la home, 2026-07-31).
-    def fake_predict(user_id, ratings, heuristic, lang="es"):
+    def fake_predict(user_id, ratings, heuristic, lang="es", for_you=False):
+        assert for_you  # es una recomendación: se explica, no se juzga
         picks = [
             # refined=True por pick es parte del contrato de predict_fit
             # (_apply_verdict_result lo pone en cada pick que el LLM cubrió)
@@ -1748,7 +1750,8 @@ def test_history_marks_heuristic_picks_as_not_refined(monkeypatch) -> None:
     session_id = fast["session_id"]
 
     # el LLM cubre solo el primero; el resto queda con el why del motor
-    def fake_predict(user_id, ratings, heuristic, lang="es"):
+    def fake_predict(user_id, ratings, heuristic, lang="es", for_you=False):
+        assert for_you  # es una recomendación: se explica, no se juzga
         first, *rest = heuristic.recommendations
         picks = [first.model_copy(update={"why": "razón del agente", "refined": True})] + rest
         return heuristic.model_copy(update={"recommendations": picks})
@@ -2640,7 +2643,7 @@ def test_new_picks_keeps_available_unseen_titles_with_llm_enabled(monkeypatch) -
     monkeypatch.setattr("backend.app.main.llm_client.refine_recommendations", rank_by_match)
     monkeypatch.setattr(
         "backend.app.main.llm_client.predict_fit",
-        lambda user_id, ratings, response, lang="es": response,
+        lambda user_id, ratings, response, lang="es", for_you=False: response,
     )
     headers = _auth_headers("newpickschanges")
 

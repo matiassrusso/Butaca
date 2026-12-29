@@ -1727,8 +1727,8 @@ def fetch_personalized_candidates(
     endpoint does work on /tv, so it's the only per-item signal series get.
     Always mixes in a small unpersonalized "exploration" slice (reusing
     fetch_candidates as-is) so the pool doesn't fully collapse into the user's
-    existing taste bubble; recommender.py reserves a pick slot for it via the
-    "_source" tag. That slice also gets keyword tags now (same cap as
+    existing taste bubble. It competes on score like everything else (it used
+    to have a reserved slot, see recommender._pick_with_variety). That slice also gets keyword tags now (same cap as
     profile/series), otherwise it never had a shot at matching on equal
     footing in recommend()'s scoring."""
     api_key = os.environ.get("TMDB_API_KEY")

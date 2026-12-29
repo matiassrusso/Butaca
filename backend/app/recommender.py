@@ -55,6 +55,12 @@ MIN_MATCH_SCORE = 60
 # y _finish_recommend se pone a pedir pools más grandes seguido.
 EMBEDDING_WEIGHT = 6
 
+# el lugar "distinto" de la tanda (_pick_with_variety): cuánto baja en el ranking
+# puede ir a buscarlo y cuánto vale no compartir géneros. Con 20 o 30 en vez de
+# 10 los aciertos bajan a 71 y 70.
+VARIETY_POOL = 60
+VARIETY_WEIGHT = 10
+
 NEGATIVE_HINTS = {
     "boring": ["slow", "quiet"],
     "empty": ["slow", "melancholic"],
@@ -438,7 +444,7 @@ def _collect_preference_tags(ratings: list[RatedItem]) -> tuple[set[str], set[st
 
 
 def _pick_with_genre_coverage(
-    scored: list[tuple[float, Recommendation, set[str], str]],
+    scored: list[tuple[float, Recommendation, set[str], dict]],
     required_any_groups: tuple[frozenset[str], ...],
     limit: int = 6,
 ) -> list[Recommendation]:
@@ -462,11 +468,11 @@ def _pick_with_genre_coverage(
             None,
         )
         if match:
-            score, rec, _tags, _source = match
+            score, rec, _tags, _item = match
             chosen.append((score, rec))
             chosen_ids.add(id(rec))
 
-    for score, rec, _tags, _source in scored:
+    for score, rec, _tags, _item in scored:
         if len(chosen) >= limit:
             break
         if id(rec) in chosen_ids:
@@ -478,31 +484,36 @@ def _pick_with_genre_coverage(
     return [rec for _, rec in chosen]
 
 
-def _pick_with_exploration(
-    scored: list[tuple[float, Recommendation, set[str], str]],
+def _pick_with_variety(
+    scored: list[tuple[float, Recommendation, set[str], dict]],
     limit: int = 6,
-    exploration_slots: int = 1,
 ) -> list[Recommendation]:
-    # reserves a slot for the best-scoring candidate sourced from the
-    # unpersonalized "exploration" query (tmdb_client.fetch_personalized_
-    # candidates tags these "_source": "exploration") so a fully personalized
-    # pool doesn't collapse the picks into a single narrow taste bubble.
-    # Candidates without a "_source" (mock catalog, plain fetch_candidates)
-    # default to "profile" and are unaffected — same as plain top-N before.
-    exploration = [triple for triple in scored if triple[3] == "exploration"]
-    reserved = exploration[:exploration_slots]
-    reserved_ids = {id(triple[1]) for triple in reserved}
+    """Los mejores por puntaje, con el último lugar para algo distinto que
+    igual tenga un motivo: de lo que recomienda TMDb a partir de un título que
+    esta persona amó, lo que mejor combina puntaje y géneros que los otros no
+    tienen.
 
-    picks: list[tuple[float, Recommendation]] = [(triple[0], triple[1]) for triple in reserved]
-    for score, rec, _tags, _source in scored:
-        if len(picks) >= limit:
-            break
-        if id(rec) in reserved_ids:
-            continue
-        picks.append((score, rec))
+    Antes ese lugar era para lo mejor del top histórico de TMDb, igual para
+    todos y sin relación con el gusto (El Padrino II a un fan de Superbad).
+    Medido el 2026-12-29 escondiendo un tercio de lo amado en 9 perfiles, tres
+    tandas cada uno: ese lugar acertó 0 de 81 veces y usó 13 títulos para 27
+    lugares. Así, los aciertos pasan de 68 a 74 de 192 y no repite ninguno.
+    Sin lugar reservado da 73, con una tanda bastante más pareja."""
+    top, rest = scored[: limit - 1], scored[limit - 1 : VARIETY_POOL]
+    if not rest:
+        return [quad[1] for quad in top]
 
-    picks.sort(key=lambda pair: pair[0], reverse=True)
-    return [rec for _, rec in picks]
+    top_genres = [set(quad[3].get("genres") or []) for quad in top]
+
+    def _value(quad: tuple[float, Recommendation, set[str], dict]) -> float:
+        genres = set(quad[3].get("genres") or [])
+        overlap = max((len(genres & other) / len(genres | other) for other in top_genres if genres | other), default=1.0)
+        return quad[0] + VARIETY_WEIGHT * (1 - overlap)
+
+    # sin nada que salga de un título amado (series, catálogo mock, modos sin
+    # perfil) queda el siguiente por puntaje, como un top-N común
+    last = max((quad for quad in rest if quad[3].get("_because")), key=_value, default=rest[0])
+    return [quad[1] for quad in sorted([*top, last], key=lambda quad: quad[0], reverse=True)]
 
 
 def recommend(
@@ -580,7 +591,7 @@ def recommend(
     # recommender.py sigue siendo puro scoring
     affinity = embedding_affinity or {}
 
-    scored: list[tuple[float, Recommendation, set[str], str]] = []
+    scored: list[tuple[float, Recommendation, set[str], dict]] = []
     for item in catalog:
         if _normalize(item["title"]) in seen_titles:
             continue
@@ -603,7 +614,7 @@ def recommend(
         # toward these, this scores the actual per-candidate match on top so
         # the "why" can name the specific person/decade behind the pick.
         # item.get(...) is safe against candidates without this data (mock
-        # catalog, series, exploration slice): no match, no bonus.
+        # catalog, series, unpersonalized slice): no match, no bonus.
         matched_director = item.get("director") if item.get("director") in profile_directors else None
         matched_actors = set(item.get("actors") or []) & profile_actors
         item_decade = (item["year"] // 10) * 10
@@ -750,7 +761,7 @@ def recommend(
                     vote_average=item.get("vote_average"),
                 ),
                 groups_hit,
-                item.get("_source", "profile"),
+                item,
             )
         )
 
@@ -763,7 +774,7 @@ def recommend(
     if required_any_groups:
         picks = _pick_with_genre_coverage(scored, required_any_groups, limit=limit)
     else:
-        picks = _pick_with_exploration(scored, limit=limit)
+        picks = _pick_with_variety(scored, limit=limit)
 
     return RecommendResponse(
         taste_summary=summarize_taste(taste_ratings, mood, lang),

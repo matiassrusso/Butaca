@@ -268,8 +268,6 @@ WRITING_RULES = (
     "- Prohibido abrir con \"Te va a encantar porque\" en más de uno.\n"
     "- Variá el verbo: enganchar, cerrar, funcionar, costar, aburrir, sorprender, "
     "resonar, chocar. No uses \"encantar\" más de una vez en toda la respuesta.\n"
-    "- Si algo es tibio o no le va a gustar, decilo derecho y sin adornos: un \"no creo "
-    "que te cierre\" honesto vale más que un elogio inflado.\n"
     "- Argentino natural, como se lo contarías a un amigo. Nada de construcciones raras: "
     "\"tenés chances de encantarte\" está MAL, no es español.\n"
     "- No repitas la misma estructura de comparación (\"al igual que con X o Y\") en "
@@ -311,6 +309,24 @@ WRITING_RULES = (
     "lo nombres."
 )
 
+# Dos formas de ser honesto, según la pantalla. En la home y el buscador el
+# título no lo eligió Butaca y la pregunta es si le va a gustar. En /recommend
+# ya es una recomendación con su porcentaje al lado: con la primera regla, 15 de
+# 48 textos salían en contra ("76% · no creo que te cierre", 2026-12-29); con la
+# segunda, 0 de 96.
+VERDICT_RULE = (
+    "- Si algo es tibio o no le va a gustar, decilo derecho y sin adornos: un \"no creo "
+    "que te cierre\" honesto vale más que un elogio inflado."
+)
+
+PICK_RULE = (
+    "- Estos títulos YA son tu recomendación para esta persona: cada texto cuenta por qué "
+    "le puede funcionar a ella. Si algo le puede costar (es lenta, larga, violenta, va por "
+    "otro lado de lo que suele ver), avisalo en media frase y terminá en lo que sí la "
+    "sostiene. Está PROHIBIDO decir que no le va a cerrar, que no es para ella o que otra "
+    "le gustaría más. Tampoco infles: nada de prometer que le va a encantar."
+)
+
 SCORE_RULE = (
     "Si citás el puntaje de un título de 'Reseñas completas', usá EXACTAMENTE el que "
     "aparece ahí (no inventes un número si el título dice 'sin puntaje numérico')."
@@ -343,8 +359,6 @@ WRITING_RULES_EN = (
     "- Forbidden to open with \"You're going to love this because\" in more than one.\n"
     "- Vary your verbs: hook, land, click, cost you, bore, surprise, hit, clash. Don't use "
     "\"love\" more than once in the whole response.\n"
-    "- If something's lukewarm or a bad fit, say so plainly, no sugarcoating: an honest "
-    "\"I don't think this'll click for you\" beats an inflated compliment.\n"
     "- Natural English, like you'd tell a friend. No stiff or awkward constructions.\n"
     "- Don't repeat the same comparison structure (\"just like X or Y\") in every one: "
     "sometimes cite one title, sometimes none and just describe the pattern.\n"
@@ -377,6 +391,19 @@ WRITING_RULES_EN = (
     "name it."
 )
 
+VERDICT_RULE_EN = (
+    "- If something's lukewarm or a bad fit, say so plainly, no sugarcoating: an honest "
+    "\"I don't think this'll click for you\" beats an inflated compliment."
+)
+
+PICK_RULE_EN = (
+    "- These titles ALREADY are your recommendation for this person: each text says why it "
+    "can work for them. If something may be a hurdle (it's slow, long, violent, off their "
+    "usual path), flag it in half a sentence and end on what makes it worth it. It's "
+    "FORBIDDEN to say it won't click, that it isn't for them or that they'd like another "
+    "one more. Don't inflate either: no promising they'll love it."
+)
+
 SCORE_RULE_EN = (
     "If you cite a title's score from 'Full reviews', use EXACTLY the one that appears "
     "there (don't make up a number if the title says 'no numeric score')."
@@ -390,6 +417,8 @@ MATCH_SCORE_RULE_EN = (
 
 _AGENT_VOICE_BY_LANG = {"es": AGENT_VOICE, "en": AGENT_VOICE_EN}
 _WRITING_RULES_BY_LANG = {"es": WRITING_RULES, "en": WRITING_RULES_EN}
+_VERDICT_RULE_BY_LANG = {"es": VERDICT_RULE, "en": VERDICT_RULE_EN}
+_PICK_RULE_BY_LANG = {"es": PICK_RULE, "en": PICK_RULE_EN}
 _SCORE_RULE_BY_LANG = {"es": SCORE_RULE, "en": SCORE_RULE_EN}
 _MATCH_SCORE_RULE_BY_LANG = {"es": MATCH_SCORE_RULE, "en": MATCH_SCORE_RULE_EN}
 _RATING_LABELS_BY_LANG = {
@@ -469,7 +498,7 @@ def _build_prompt(
         f"{_candidate_lines(heuristic)}\n\n"
         "Devolvé un resumen breve del gusto del usuario que use el perfil de arriba, no una "
         "frase genérica, y para cada pick elegido una razón de 1-2 frases.\n\n"
-        f"{_WRITING_RULES_BY_LANG[lang]}\n\n"
+        f"{_WRITING_RULES_BY_LANG[lang]}\n{_PICK_RULE_BY_LANG[lang]}\n\n"
         f"{_SCORE_RULE_BY_LANG[lang]}\n\n"
         f"{_MATCH_SCORE_RULE_BY_LANG[lang]}\n\n"
         # reforzado cerca del final a propósito (2026-08-03, TASKS.md): un
@@ -801,11 +830,18 @@ def refine_recommendations(
 
 
 def _build_verdict_prompt(
-    ratings: list[RatedItem], heuristic: RecommendResponse, lang: str = "es"
+    ratings: list[RatedItem],
+    heuristic: RecommendResponse,
+    lang: str = "es",
+    for_you: bool = False,
 ) -> str:
     """Tarea: opinar sobre títulos YA elegidos (no elegirlos). La usan las
     semanales de la home y el buscador — en los dos casos el set viene dado y
     lo único que falta es el veredicto para esta persona.
+
+    for_you=True es la tanda de /recommend: el set también está cerrado, pero
+    lo eligió el motor para esta persona, así que se explica en vez de juzgarse
+    (ver PICK_RULE). No pide match_score: ahí se muestra siempre el del motor.
 
     `heuristic` acá ya viene filtrado de títulos que el usuario puntuó antes
     (predict_fit los saca del pool), así que el count es dinámico en vez de
@@ -816,32 +852,48 @@ def _build_verdict_prompt(
     language_line = (
         "" if lang == "es" else "Write your ENTIRE response (every why) in English.\n\n"
     )
+    each = "CADA UNO" if plural else "ese título"
+    task = (
+        f"{'Estos son' if plural else 'Este es'} {count} "
+        f"{'títulos que ya están elegidos' if plural else 'título que ya está elegido'} — no "
+        "elegís vos cuál mostrar. "
+        + (
+            f"Se {'los' if plural else 'lo'} estamos recomendando a ESTA persona a partir de "
+            f"su historial. Tu trabajo es contarle, para {each}, por qué"
+            if for_you
+            else f"Tu trabajo es decir, para {each}, si le va a gustar o no a ESTA persona en "
+            "particular"
+        )
+        + (f". Escribí sobre {count}, ninguno de menos" if plural else "")
+    )
     return (
         f"{_AGENT_VOICE_BY_LANG[lang]}\n\n"
         f"{language_line}"
         f"{_profile_block(ratings)}\n\n"
-        f"{'Estos son' if plural else 'Este es'} {count} "
-        f"{'títulos que ya están elegidos' if plural else 'título que ya está elegido'} — no "
-        f"elegís vos cuál mostrar. Tu trabajo es decir, para "
-        f"{'CADA UNO' if plural else 'ese título'}, si le va a gustar o no a ESTA persona en "
-        f"particular{f'. Escribí sobre {count}, ninguno de menos' if plural else ''}:\n"
+        f"{task}:\n"
         f"{_candidate_lines(heuristic)}\n\n"
-        f"Para cada uno, 1-2 frases con tu veredicto.\n\n"
-        f"{_WRITING_RULES_BY_LANG[lang]}\n\n"
+        f"Para cada uno, 1-2 frases{'' if for_you else ' con tu veredicto'}.\n\n"
+        f"{_WRITING_RULES_BY_LANG[lang]}\n{(_PICK_RULE_BY_LANG if for_you else _VERDICT_RULE_BY_LANG)[lang]}\n\n"
         f"{_SCORE_RULE_BY_LANG[lang]}\n\n"
-        f"{_MATCH_SCORE_RULE_BY_LANG[lang]}\n\n"
+        f"{'' if for_you else _MATCH_SCORE_RULE_BY_LANG[lang] + chr(10) * 2}"
         "Respondé ÚNICAMENTE con un JSON válido, sin texto ni markdown alrededor, con esta forma "
         'exacta: {"picks": [{"title": "...", "kind": "movie|series", "tmdb_id": 123, '
-        '"why": "...", "match_score": 85}, ...]}'
+        '"why": "..."'
+        + ("" if for_you else ', "match_score": 85')
+        + "}, ...]}"
         + (f" — un elemento por cada uno de los {count}, nunca menos." if plural else ".")
     )
 
 
 def _verdict_cache_key(
-    user_id: int, ratings: list[RatedItem], heuristic: RecommendResponse, lang: str = "es"
-) -> tuple[int, tuple, str, str]:
+    user_id: int,
+    ratings: list[RatedItem],
+    heuristic: RecommendResponse,
+    lang: str = "es",
+    for_you: bool = False,
+) -> tuple[int, tuple, str, str, bool]:
     candidates = tuple(_candidate_identity(rec) for rec in heuristic.recommendations)
-    return (user_id, candidates, _profile_block(ratings), normalize_lang(lang))
+    return (user_id, candidates, _profile_block(ratings), normalize_lang(lang), for_you)
 
 
 def _predictable_recs(
@@ -921,7 +973,11 @@ def _apply_verdict_result(
 
 
 def predict_fit(
-    user_id: int, ratings: list[RatedItem], heuristic: RecommendResponse, lang: str = "es"
+    user_id: int,
+    ratings: list[RatedItem],
+    heuristic: RecommendResponse,
+    lang: str = "es",
+    for_you: bool = False,
 ) -> RecommendResponse:
     """Veredicto del agente sobre títulos YA elegidos: '¿le va a gustar o no a
     esta persona?'. La contracara de refine_recommendations, que además ELIGE
@@ -929,15 +985,18 @@ def predict_fit(
 
     La usan las semanales de la home (set fijo de 5, pedido 2026-07-30) y el
     buscador (un solo título, pedido 2026-07-31) — misma voz, mismo prompt,
-    mismo manejo de 'ya la viste'. A diferencia de refine_recommendations el
-    set es fijo: ningún título se pierde aunque el LLM no lo cubra o devuelva
-    basura para alguno; en ese caso queda con su why heurístico (mejor una
-    card con razón genérica que una card faltante)."""
+    mismo manejo de 'ya la viste'. También los picks de /recommend una vez
+    mostrados, con for_you=True (ver _build_verdict_prompt).
+
+    A diferencia de refine_recommendations el set es fijo: ningún título se
+    pierde aunque el LLM no lo cubra o devuelva basura para alguno; en ese caso
+    queda con su why heurístico (mejor una card con razón genérica que una card
+    faltante)."""
     api_key = _require_configured()
     if not heuristic.recommendations:
         raise LlmError("No hay candidatos para opinar.")
 
-    cache_key = _verdict_cache_key(user_id, ratings, heuristic, lang)
+    cache_key = _verdict_cache_key(user_id, ratings, heuristic, lang, for_you)
     _, predictable = _predictable_recs(ratings, heuristic)
 
     result: dict | None = None
@@ -957,7 +1016,7 @@ def predict_fit(
                 del _VERDICT_CACHE[cache_key]
         if result is None:
             result = _call_nvidia_with_fallback(
-                _build_verdict_prompt(ratings, predictable_heuristic, lang), api_key
+                _build_verdict_prompt(ratings, predictable_heuristic, lang, for_you), api_key
             )
         if not cache_hit:
             _VERDICT_CACHE[cache_key] = (_now_monotonic() + REFINE_CACHE_TTL_SECONDS, result)
@@ -1272,7 +1331,7 @@ def _build_chat_prompt(
         f"{no_history}"
         f"{_CHAT_TASK_BY_LANG[lang]}\n\n"
         f"{_chat_history_lines(messages, lang)}\n\n"
-        f"{_WRITING_RULES_BY_LANG[lang]}\n\n"
+        f"{_WRITING_RULES_BY_LANG[lang]}\n{_VERDICT_RULE_BY_LANG[lang]}\n\n"
         f"{_CHAT_OVERRIDE_BY_LANG[lang]}\n\n"
         f"{_SCORE_RULE_BY_LANG[lang]}\n\n"
         "Respondé ÚNICAMENTE con un JSON válido, sin texto ni markdown alrededor, con esta "
