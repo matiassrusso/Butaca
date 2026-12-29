@@ -133,26 +133,6 @@ no datos de usuario.
 Fuente de verdad: `PICK_OPTIONS` en `backend/app/recommender.py`. El
 frontend reemplaza acá el array `genreOptions` que antes tenía hardcodeado.
 
-## `POST /recommend`
-
-Endpoint viejo para mandar ratings ya parseados. No requiere auth, no
-persiste nada — quedó igual que antes, sin uso desde el frontend.
-
-### Body
-
-```json
-{
-  "mood": "psychological",
-  "ratings": [
-    {
-      "title": "Enemy",
-      "rating": 4.5,
-      "review": "psychological and weird in a good way"
-    }
-  ]
-}
-```
-
 ## `POST /recommend/zip`
 
 Endpoint usado por la web. **Requiere auth.** Recibe el `.zip` completo que

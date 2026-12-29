@@ -236,7 +236,8 @@ def _ratings_lines(ratings: list[RatedItem]) -> str:
 def _candidate_lines(heuristic: RecommendResponse) -> str:
     return "\n".join(
         f"- [{rec.kind}, tmdb_id={rec.tmdb_id if rec.tmdb_id is not None else 'none'}] "
-        f"{rec.title} ({rec.year}, tags: {', '.join(rec.tags)}): {rec.overview[:150]}"
+        f"{rec.title} ({rec.year}{f', dir. {rec.director}' if rec.director else ''}, "
+        f"tags: {', '.join(rec.tags)}): {rec.overview[:150]}"
         for rec in heuristic.recommendations
     )
 
@@ -304,6 +305,9 @@ WRITING_RULES = (
     "otro lado: el ritmo, la estructura, las actuaciones, el humor, la época, la "
     "dirección, lo que va a sentir al terminarla. Repetir el mismo par de adjetivos en "
     "los 6 hace que se lean como el mismo texto.\n"
+    # "DeSantis vuelve a jugar con la percepción", sobre Enemy (2026-12-29)
+    "- Nombrá a quien dirige o actúa SOLO si ese nombre figura acá arriba junto a ese "
+    "título. Si no figura, hablá de la película sin nombrar a nadie: no completes de memoria.\n"
     "- Escribí SOLO palabras reales de español, separadas por espacios. Prohibido pegar "
     "dos palabras o títulos en una sola (ej: \"Zodiacomodoro\") — si dudás de un título, no "
     "lo nombres."
@@ -386,6 +390,8 @@ WRITING_RULES_EN = (
     "else: the pacing, the structure, the performances, the humor, the era, the directing, "
     "how they'll feel when it ends. Repeating the same pair of adjectives across all 6 "
     "makes them read as the same text.\n"
+    "- Name a director or actor ONLY if that name appears above next to that title. If it "
+    "doesn't, talk about the movie without naming anyone: don't fill it in from memory.\n"
     "- Write ONLY real English words, separated by spaces. Never glue two words or titles "
     "together into one (e.g. \"Zodiacobsession\") — if you're unsure about a title, don't "
     "name it."

@@ -77,7 +77,6 @@ Decisión tuya:
 - Los movimientos ("Cine mudo romántico") siguen en español en la versión en inglés.
 - El motor lee solo palabras en inglés de las reseñas; las escritas en español no
   suman al puntaje (el LLM sí las lee).
-- `POST /recommend` es código muerto y sin login.
 - Carrera en el tope diario de `/recommend`; usuarios invitados y tokens vencidos
   no se purgan; historial sin paginar.
 - Accesibilidad: las estrellas no se manejan con flechas; History, Wrapped y Perfil
@@ -106,3 +105,7 @@ Decisión tuya:
   la home ("¿le va a gustar o no?") y mostraba "76%" al lado de "no creo que te cierre".
   15 de 48 textos salían así; con la consigna nueva, 0 de 96. La home y el buscador
   siguen pudiendo decir que no.
+- **`POST /recommend`, borrado (2026-12-29).** No lo usaba nadie y no pedía login.
+- **Directores inventados, arreglado (2026-12-29).** El LLM escribió que "DeSantis" dirigió
+  Enemy: no recibía el director y lo completaba de memoria. Ahora lo recibe, y tiene
+  prohibido nombrar a alguien que no figure en los datos.

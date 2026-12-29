@@ -22,7 +22,7 @@ from backend.app.main import (
     _VIBE_RECOMPUTE_LOCK,
     app,
 )
-from backend.app.models import RatedItem
+from backend.app.models import RatedItem, Recommendation
 from backend.app.tmdb_client import TmdbError
 
 client = TestClient(app)
@@ -1741,6 +1741,25 @@ def test_refine_session_applies_llm_and_persists(monkeypatch) -> None:
     # y el flag persiste con el why: antes /history no lo devolvía y la
     # bitácora marcaba HEURÍSTICO hasta los picks que el LLM sí explicó
     assert all(item["refined"] is True for item in session["recommendations"])
+
+
+def test_refine_fills_the_director_and_survives_a_tmdb_failure(monkeypatch) -> None:
+    def credits(tmdb_id, kind="movie"):
+        if tmdb_id == 2:
+            raise TmdbError("caído")
+        return {"director": "Denis Villeneuve", "actors": []}
+
+    monkeypatch.setattr("backend.app.main.tmdb_client.fetch_taste_credits", credits)
+    recs = [
+        Recommendation(
+            title=str(i), year=2014, kind=kind, why="", match_score=80, tags=[], tmdb_id=i
+        )
+        for i, kind in ((1, "movie"), (2, "movie"), (3, "series"), (None, "movie"))
+    ]
+
+    main_module._fill_directors(recs)
+
+    assert [r.director for r in recs] == ["Denis Villeneuve", None, None, None]
 
 
 def test_history_marks_heuristic_picks_as_not_refined(monkeypatch) -> None:

@@ -39,11 +39,6 @@ class RatedItem(BaseModel):
         return min(5.0, self.rating + self.boost)
 
 
-class RecommendRequest(BaseModel):
-    mood: str = Field(default="", max_length=100)
-    ratings: list[RatedItem] = Field(default_factory=list, max_length=5000)
-
-
 class ManualRating(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     rating: float = Field(ge=0.5, le=5, multiple_of=0.5)

@@ -508,6 +508,19 @@ def test_verdict_cache_separates_batch_from_home() -> None:
     )
 
 
+def test_prompt_carries_the_director_only_when_known() -> None:
+    # sin el dato, el modelo inventó un director (2026-12-29)
+    first, *rest = HEURISTIC.recommendations
+    recs = [first.model_copy(update={"director": "Denis Villeneuve"}), *rest]
+
+    prompt = llm_client._build_verdict_prompt(
+        [], HEURISTIC.model_copy(update={"recommendations": recs}), for_you=True
+    )
+
+    assert f"{first.title} ({first.year}, dir. Denis Villeneuve, tags:" in prompt
+    assert prompt.count("dir. ") == 1
+
+
 def test_verdict_cache_is_keyed_by_language() -> None:
     # sin el idioma en la clave, el primer usuario que pide /weekly en español
     # deja cacheado ese resultado y el siguiente que lo pide en inglés recibe

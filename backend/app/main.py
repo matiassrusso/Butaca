@@ -59,7 +59,6 @@ from .models import (
     PasswordResetStartResponse,
     Recommendation,
     RegisterResponse,
-    RecommendRequest,
     RecommendResponse,
     RegisterRequest,
     SiteFeedbackRequest,
@@ -1198,11 +1197,6 @@ def delete_account(
     if not confirmed:
         raise HTTPException(status_code=401, detail=errors.msg("wrong_password", lang))
     db.delete_user_completely(user["id"], user["username"])
-
-
-@app.post("/recommend", response_model=RecommendResponse)
-def recommend_titles(payload: RecommendRequest) -> RecommendResponse:
-    return recommend(payload.ratings, payload.mood)
 
 
 @app.get("/history", response_model=RecommendationHistoryResponse)
@@ -2696,6 +2690,21 @@ def recommend_titles_from_profile(
     )
 
 
+def _fill_directors(recommendations: list[Recommendation]) -> None:
+    """El director no se guarda con el pick y sin él el LLM lo adivina. Casi
+    siempre sale del caché que dejó armar la tanda, segundos antes."""
+
+    def _fill(rec: Recommendation) -> None:
+        try:
+            rec.director = tmdb_client.fetch_taste_credits(rec.tmdb_id).get("director")
+        except tmdb_client.TmdbError as exc:
+            logger.info("Sin director para %s: %s", rec.title, exc)
+
+    missing = [r for r in recommendations if r.kind == "movie" and r.tmdb_id and not r.director]
+    with ThreadPoolExecutor(max_workers=taste_profile.MATCH_WORKERS) as pool:
+        list(pool.map(_fill, missing))
+
+
 @app.post("/recommend/sessions/{session_id}/refine", response_model=RecommendResponse)
 def refine_session(
     session_id: int,
@@ -2732,6 +2741,7 @@ def refine_session(
     if not recommendations or not _llm_allowed(user["id"]):
         return heuristic
 
+    _fill_directors(recommendations)
     try:
         refined = llm_client.predict_fit(
             user["id"], _rebuild_ratings(user["id"]), heuristic, lang, for_you=True
